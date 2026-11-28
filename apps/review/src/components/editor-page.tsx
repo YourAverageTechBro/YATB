@@ -4,13 +4,13 @@ import { Button } from '@yatb/ui/button'
 import { Progress } from '@yatb/ui/progress'
 import { commentThreads, type Draft, type ProjectDetail } from '../../shared/domain.ts'
 import {
-  clipIndexAt, cut, editedDurationMs, isKept, playableSource, restore, sourceToEdited, tokensOf, trim, wordIndexAt, wordSpan,
+  clipIndexAt, cut, editedDurationMs, isKept, playableSource, removeClip, restore, sourceToEdited, split, tokensOf, trim, wordIndexAt, wordSpan,
   type Analysis, type Clip, type Edge, type EdlRevision,
 } from '../../shared/edl.ts'
 import { api } from '../api.ts'
 import { setVersionInHash } from '../route.ts'
 import { usePolled } from '../use-polled.ts'
-import { Timeline, type Marker } from './timeline.tsx'
+import { Timeline, type Marker, type Tool } from './timeline.tsx'
 import { Transcript, type Selection } from './transcript.tsx'
 
 type History = Readonly<{ past: readonly (readonly Clip[])[]; present: readonly Clip[]; future: readonly (readonly Clip[])[] }>
@@ -46,6 +46,9 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
   const [selection, setSelection] = useState<Selection | null>(null)
   const [showCuts, setShowCuts] = useState(true)
   const [exportState, setExportState] = useState<ExportState>({ phase: 'idle' })
+  const [tool, setTool] = useState<Tool>('select')
+  // Held by value, so undo, redo, or an edit that moves the clip simply drops the selection.
+  const [selectedClip, setSelectedClip] = useState<Clip | null>(null)
 
   const durationMs = data?.probe.durationMs ?? 0
   const clips = history?.present ?? []
@@ -54,6 +57,7 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
   const kept = useMemo(() => tokens.map((t) => isKept(clips, t)), [tokens, clips])
   const current = wordIndexAt(tokens, sourceMs)
   const editedMs = sourceToEdited(clips, sourceMs)
+  const selectedIndex = selectedClip ? clips.findIndex((c) => c.startMs === selectedClip.startMs && c.endMs === selectedClip.endMs) : -1
   const markers = useMemo<Marker[]>(() => commentThreads(project.comments.filter((c) => c.draftId === draft.id))
     .map(({ root }) => ({ id: root.id, anchor: root.anchor, body: root.body, status: root.status })), [project.comments, draft.id])
 
@@ -132,8 +136,10 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
         setSourceMs(list.at(-1)?.endMs ?? at)
         return
       }
-      if (target !== at) media.currentTime = target / 1000
-      setSourceMs(target)
+      // A blade split runs straight into the next clip, so seek only across a real cut.
+      const jump = target > at + LOOKAHEAD_MS
+      if (jump) media.currentTime = target / 1000
+      setSourceMs(jump ? target : at)
       frame = requestAnimationFrame(tick)
     }
     frame = requestAnimationFrame(tick)
@@ -167,6 +173,29 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
     setSelection(null)
   }, [selectedSpan, clips, durationMs, commit])
 
+  const selectWords = useCallback((next: Selection | null) => {
+    setSelection(next)
+    if (next) setSelectedClip(null)
+  }, [])
+
+  const selectClip = useCallback((index: number | null) => {
+    setSelectedClip(index === null ? null : clipsRef.current[index] ?? null)
+    if (index !== null) setSelection(null)
+  }, [])
+
+  const chooseTool = useCallback((next: Tool) => {
+    setTool(next)
+    if (next === 'blade') setSelectedClip(null)
+  }, [])
+
+  const splitAt = useCallback((at: number) => commit(split(clipsRef.current, at)), [commit])
+
+  const deleteClip = useCallback(() => {
+    if (selectedIndex < 0) return
+    commit(removeClip(clipsRef.current, selectedIndex))
+    setSelectedClip(null)
+  }, [selectedIndex, commit])
+
   const onTrim = useCallback((index: number, edge: Edge, toMs: number) => commit(trim(clipsRef.current, index, edge, toMs, durationMs)), [commit, durationMs])
 
   useEffect(() => {
@@ -179,12 +208,15 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
       if (mod || event.altKey) return
       if (key === ' ' && !(event.target instanceof Element && event.target.closest('button, a'))) { togglePlayback(); event.preventDefault() }
       else if ((key === 'backspace' || key === 'delete') && selection) { cutSelection(); event.preventDefault() }
+      else if ((key === 'backspace' || key === 'delete') && selectedIndex >= 0) { deleteClip(); event.preventDefault() }
       else if (key === 'r' && selection && selectionHasCut) { restoreSelection(); event.preventDefault() }
-      else if (key === 'escape') setSelection(null)
+      else if (key === 'x') chooseTool('blade')
+      else if (key === 'a') chooseTool('select')
+      else if (key === 'escape') { setSelection(null); setSelectedClip(null) }
     }
     window.addEventListener('keydown', keyDown)
     return () => window.removeEventListener('keydown', keyDown)
-  }, [step, togglePlayback, cutSelection, restoreSelection, selection, selectionHasCut])
+  }, [step, togglePlayback, cutSelection, restoreSelection, deleteClip, chooseTool, selection, selectionHasCut, selectedIndex])
 
   async function startExport() {
     setExportState({ phase: 'running', progress: 0 })
@@ -239,7 +271,7 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
         </div>
         {data?.words.status === 'failed' ? <p role="alert" className="review-error ed-pad">Transcription failed: {data.words.error}</p>
           : !words ? <div className="ed-pad ed-transcribing"><span className="ed-spinner" aria-hidden="true" /> <span className="review-muted">Transcribing with whisper… word timings are cached after the first run.</span></div>
-          : <Transcript tokens={tokens} kept={kept} current={current} follow={playing} selection={selection} showCuts={showCuts} onSelect={setSelection} onSeek={seek} />}
+          : <Transcript tokens={tokens} kept={kept} current={current} follow={playing} selection={selection} showCuts={showCuts} onSelect={selectWords} onSeek={seek} />}
       </section>
       <section className="ed-right" aria-label="Preview">
         <div className="ed-video">
@@ -253,7 +285,8 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
         </div>
       </section>
     </div>
-    <Timeline clips={clips} durationMs={durationMs} peaks={data?.peaks.status === 'ready' ? data.peaks.value : undefined}
+    <Timeline tool={tool} selectedClip={selectedIndex} onTool={chooseTool} onSelectClip={selectClip} onSplit={splitAt} onDeleteClip={deleteClip}
+      clips={clips} durationMs={durationMs} peaks={data?.peaks.status === 'ready' ? data.peaks.value : undefined}
       editedMs={editedMs} follow={playing} markers={markers} onSeek={seek} onTrim={onTrim} />
   </main>
 }

@@ -100,7 +100,9 @@ body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--foreground);
 .ed-timeline { border-top: 1px solid var(--border); background: var(--card); }
 .ed-timeline-bar { display: flex; align-items: center; gap: 12px; padding: 4px 12px; border-bottom: 1px solid var(--border); }
 .ed-time { font: 600 12px 'Geist Mono Variable', monospace; }
-.ed-zoom { margin-left: auto; display: flex; gap: 2px; }
+.ed-tools { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.ed-tools kbd { font: 500 10px 'Geist Mono Variable', monospace; opacity: .6; }
+.ed-zoom { display: flex; gap: 2px; }
 .ed-timeline-scroll { overflow-x: auto; overflow-y: hidden; }
 .ed-timeline-inner { position: relative; height: 132px; cursor: pointer; touch-action: none; }
 .ed-ruler { position: relative; height: 22px; border-bottom: 1px solid var(--border); }
@@ -120,3 +122,7 @@ body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--foreground);
 .ed-handle:hover, .ed-clip[data-dragging] .ed-handle { background: oklch(0.78 0.16 75); }
 .ed-playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--destructive); pointer-events: none; }
 .ed-playhead::before { content: ''; position: absolute; top: 0; left: -5px; border: 6px solid transparent; border-top-color: var(--destructive); }
+.ed-clip[data-selected] { border: 2px solid oklch(0.78 0.16 75); background: color-mix(in oklch, oklch(0.78 0.16 75) 14%, transparent); }
+.ed-timeline-inner[data-tool='blade'] { cursor: crosshair; }
+.ed-timeline-inner[data-tool='blade'] .ed-handle { pointer-events: none; }
+.ed-blade-line { position: absolute; top: 22px; bottom: 0; width: 0; border-left: 2px dashed oklch(0.78 0.16 75); pointer-events: none; }

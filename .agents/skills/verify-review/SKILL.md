@@ -57,6 +57,7 @@ Stable handles for manual drives (T3 or Codex browser) and for extending the scr
 - **Transcript.** Tokens are `.ed-transcript [data-i="<index>"]`. Cut tokens carry `data-cut`, pause tokens `data-gap`, the playing word `data-current`, and the selection `data-selected`.
 - **Transcript gestures.** Drag to select, double-click to select one word, Shift-click to extend, ⌫ or Delete to cut, R to restore, Esc to clear. ⌘Z and ⇧⌘Z undo and redo, and Space plays.
 - **Selection bar buttons.** `Cut` and `Restore`. Restore stays disabled unless the selection contains cut words.
+- **Timeline tools.** The `Timeline tool` group holds `Select` (key A) and `Blade` (key X), with `aria-pressed` on the active one, plus `Delete clip` while a clip is selected. In Blade mode, clicking the track splits the clip under the pointer. In Select mode, clicking a clip selects it (`.ed-clip[data-selected]`) and ⌫ deletes it.
 - **Timeline.** `Zoom in`, `Zoom out`, and `Fit timeline`. Clip edges are sliders named `Start of clip N` and `End of clip N`, whose `aria-valuenow` is the source millisecond. Comment markers are buttons named `Comment at m:ss.s: <body>`.
 - **Preview.** `.ed-video video` and the `Play` / `Pause` button.
 

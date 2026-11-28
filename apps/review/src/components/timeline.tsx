@@ -1,11 +1,18 @@
-import { Maximize2, ZoomIn, ZoomOut } from 'lucide-react'
+import { Maximize2, MousePointer2, Scissors, Trash2, ZoomIn, ZoomOut } from 'lucide-react'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@yatb/ui/button'
 import { formatTimestamp, type ReviewAnchor } from '../../shared/domain.ts'
 import { clipIndexAt, editedDurationMs, editedToSource, layout, sourceToEdited, trim, type Clip, type Edge, type Peaks } from '../../shared/edl.ts'
 
 export type Marker = Readonly<{ id: string; anchor: ReviewAnchor; body: string; status: string }>
+export type Tool = 'select' | 'blade'
 type Props = Readonly<{
+  tool: Tool
+  selectedClip: number
+  onTool: (tool: Tool) => void
+  onSelectClip: (index: number | null) => void
+  onSplit: (sourceMs: number) => void
+  onDeleteClip: () => void
   clips: readonly Clip[]
   durationMs: number
   peaks: Peaks | undefined
@@ -22,13 +29,14 @@ const MIN_PX_PER_S = 2
 const MAX_PX_PER_S = 400
 const TICK_STEPS_S = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600]
 
-export const Timeline = memo(function Timeline({ clips, durationMs, peaks, editedMs, follow, markers, onSeek, onTrim }: Props) {
+export const Timeline = memo(function Timeline({ tool, selectedClip, onTool, onSelectClip, onSplit, onDeleteClip, clips, durationMs, peaks, editedMs, follow, markers, onSeek, onTrim }: Props) {
   const scroller = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const [viewport, setViewport] = useState({ left: 0, width: 800 })
   const [zoom, setZoom] = useState<number | null>(null)
   const [drag, setDrag] = useState<Drag | null>(null)
   const scrubbing = useRef(false)
+  const [bladeMs, setBladeMs] = useState<number | null>(null)
 
   const shown = useMemo(() => (drag ? trim(clips, drag.index, drag.edge, drag.toMs, durationMs) : clips), [clips, drag, durationMs])
   const placed = useMemo(() => layout(shown), [shown])
@@ -140,8 +148,13 @@ export const Timeline = memo(function Timeline({ clips, durationMs, peaks, edite
     setDrag(null)
   }
 
-  function scrub(event: React.PointerEvent) {
+  // Blade splits where you click. Select picks the clip under the pointer (or clears it on empty track) and scrubs.
+  function press(event: React.PointerEvent) {
     if (event.button !== 0) return
+    const atMs = msAt(event.clientX)
+    if (tool === 'blade') return onSplit(editedToSource(shown, atMs))
+    const clip = event.target instanceof Element ? event.target.closest<HTMLElement>('.ed-clip') : null
+    onSelectClip(clip ? Number(clip.dataset.index) : null)
     scrubbing.current = true
     event.currentTarget.setPointerCapture(event.pointerId)
     onSeek(editedToSource(shown, msAt(event.clientX)))
@@ -152,6 +165,11 @@ export const Timeline = memo(function Timeline({ clips, durationMs, peaks, edite
     <div className="ed-timeline-bar">
       <output className="ed-time">{formatTimestamp(editedMs)} / {formatTimestamp(totalMs)}</output>
       <span className="review-muted">{shown.length} clip{shown.length === 1 ? '' : 's'} · {formatTimestamp(durationMs - totalMs)} cut</span>
+      <div className="ed-tools" role="group" aria-label="Timeline tool">
+        <Button variant={tool === 'select' ? 'secondary' : 'ghost'} size="sm" aria-pressed={tool === 'select'} title="Select clips (A)" onClick={() => onTool('select')}><MousePointer2 /> Select <kbd>A</kbd></Button>
+        <Button variant={tool === 'blade' ? 'secondary' : 'ghost'} size="sm" aria-pressed={tool === 'blade'} title="Blade: click a clip to split it (X)" onClick={() => onTool('blade')}><Scissors /> Blade <kbd>X</kbd></Button>
+        {selectedClip >= 0 && <Button variant="ghost" size="sm" title="Delete the selected clip (⌫)" onClick={onDeleteClip}><Trash2 /> Delete clip <kbd>⌫</kbd></Button>}
+      </div>
       <div className="ed-zoom">
         <Button variant="ghost" size="icon-sm" aria-label="Zoom out" title="Zoom out (⌘ scroll)" onClick={() => zoomAround(1 / 1.6)}><ZoomOut /></Button>
         <Button variant="ghost" size="icon-sm" aria-label="Zoom in" title="Zoom in (⌘ scroll)" onClick={() => zoomAround(1.6)}><ZoomIn /></Button>
@@ -160,8 +178,13 @@ export const Timeline = memo(function Timeline({ clips, durationMs, peaks, edite
     </div>
     <div ref={scroller} className="ed-timeline-scroll">
       <div className="ed-timeline-inner" style={{ width: inner }}
-        onPointerDown={scrub}
-        onPointerMove={(event) => { if (scrubbing.current) onSeek(editedToSource(shown, msAt(event.clientX))) }}
+        data-tool={tool}
+        onPointerDown={press}
+        onPointerMove={(event) => {
+          if (tool === 'blade') setBladeMs(msAt(event.clientX))
+          else if (scrubbing.current) onSeek(editedToSource(shown, msAt(event.clientX)))
+        }}
+        onPointerLeave={() => setBladeMs(null)}
         onPointerUp={() => { scrubbing.current = false }}>
         <div className="ed-ruler">{ticks.map((ms) => <span key={ms} style={{ left: xOf(ms) }}>{formatTimestamp(ms)}</span>)}</div>
         <div className="ed-markers">{markers.map((m) => {
@@ -174,7 +197,7 @@ export const Timeline = memo(function Timeline({ clips, durationMs, peaks, edite
         })}</div>
         <div className="ed-track">
           <canvas ref={canvas} className="ed-wave" style={{ left: viewport.left, width: viewport.width }} />
-          {placed.map((clip, index) => <div key={index} className="ed-clip" data-dragging={drag?.index === index || undefined}
+          {placed.map((clip, index) => <div key={index} className="ed-clip" data-index={index} data-selected={selectedClip === index || undefined} data-dragging={drag?.index === index || undefined}
             style={{ left: xOf(clip.atMs), width: Math.max(2, (clip.endMs - clip.startMs) * pxPerMs) }}
             title={`Source ${formatTimestamp(clip.startMs)}–${formatTimestamp(clip.endMs)}`}>
             {(['start', 'end'] as const).map((edge) => <span key={edge} className="ed-handle" data-edge={edge} role="slider"
@@ -182,6 +205,7 @@ export const Timeline = memo(function Timeline({ clips, durationMs, peaks, edite
               onPointerDown={(event) => drag === null && startTrim(event, index, edge)} onPointerMove={moveTrim} onPointerUp={endTrim} onPointerCancel={() => setDrag(null)} />)}
           </div>)}
         </div>
+        {tool === 'blade' && bladeMs !== null && <div className="ed-blade-line" style={{ left: xOf(bladeMs) }} />}
         <div className="ed-playhead" style={{ left: xOf(editedMs) }} />
       </div>
     </div>
