@@ -183,6 +183,11 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
     if (index !== null) setSelection(null)
   }, [])
 
+  const chooseTool = useCallback((next: Tool) => {
+    setTool(next)
+    if (next === 'blade') setSelectedClip(null)
+  }, [])
+
   const splitAt = useCallback((at: number) => commit(split(clipsRef.current, at)), [commit])
 
   const deleteClip = useCallback(() => {
@@ -205,13 +210,13 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
       else if ((key === 'backspace' || key === 'delete') && selection) { cutSelection(); event.preventDefault() }
       else if ((key === 'backspace' || key === 'delete') && selectedIndex >= 0) { deleteClip(); event.preventDefault() }
       else if (key === 'r' && selection && selectionHasCut) { restoreSelection(); event.preventDefault() }
-      else if (key === 'x') { setTool('blade'); setSelectedClip(null) }
-      else if (key === 'a') setTool('select')
+      else if (key === 'x') chooseTool('blade')
+      else if (key === 'a') chooseTool('select')
       else if (key === 'escape') { setSelection(null); setSelectedClip(null) }
     }
     window.addEventListener('keydown', keyDown)
     return () => window.removeEventListener('keydown', keyDown)
-  }, [step, togglePlayback, cutSelection, restoreSelection, deleteClip, selection, selectionHasCut, selectedIndex])
+  }, [step, togglePlayback, cutSelection, restoreSelection, deleteClip, chooseTool, selection, selectionHasCut, selectedIndex])
 
   async function startExport() {
     setExportState({ phase: 'running', progress: 0 })
@@ -280,7 +285,7 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
         </div>
       </section>
     </div>
-    <Timeline tool={tool} selectedClip={selectedIndex} onTool={(next) => { setTool(next); if (next === 'blade') setSelectedClip(null) }} onSelectClip={selectClip} onSplit={splitAt} onDeleteClip={deleteClip}
+    <Timeline tool={tool} selectedClip={selectedIndex} onTool={chooseTool} onSelectClip={selectClip} onSplit={splitAt} onDeleteClip={deleteClip}
       clips={clips} durationMs={durationMs} peaks={data?.peaks.status === 'ready' ? data.peaks.value : undefined}
       editedMs={editedMs} follow={playing} markers={markers} onSeek={seek} onTrim={onTrim} />
   </main>
