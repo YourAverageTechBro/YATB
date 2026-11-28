@@ -1,3 +1,4 @@
+import type { Analysis, Clip, EdlRevision, ExportJob, Span } from '../shared/edl.ts'
 import type { Comment, CommentStatus, ProjectDetail, ProjectSummary, ReviewAnchor } from '../shared/domain.ts'
 
 async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
@@ -18,5 +19,9 @@ export const api = {
   addComment: (draftId: string, input: { parentId?: string; anchor: ReviewAnchor; body: string }) => call<Comment>(`/api/drafts/${draftId}/comments`, 'POST', input),
   editComment: (id: string, body: string) => call<Comment>(`/api/comments/${id}`, 'PATCH', { body }),
   setStatus: (id: string, status: CommentStatus) => call<Comment>(`/api/comments/${id}/status`, 'POST', { status }),
+  editor: (draftId: string) => call<Analysis & { edl: EdlRevision; cuts: Span[] }>(`/api/drafts/${draftId}/editor`),
+  saveEdl: (draftId: string, clips: readonly Clip[]) => call<EdlRevision>(`/api/drafts/${draftId}/edl`, 'POST', { clips }),
+  startExport: (draftId: string, revision: number) => call<{ jobId: string }>(`/api/drafts/${draftId}/export`, 'POST', { revision }),
+  exportJob: (jobId: string) => call<ExportJob>(`/api/exports/${jobId}`),
   deleteComment: (id: string) => call<void>(`/api/comments/${id}`, 'DELETE'),
 }

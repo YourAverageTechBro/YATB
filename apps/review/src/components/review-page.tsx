@@ -1,11 +1,11 @@
-import { Check, Copy } from 'lucide-react'
+import { Check, Copy, Scissors } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, AlertDescription } from '@yatb/ui/alert'
 import { Badge } from '@yatb/ui/badge'
 import { Button } from '@yatb/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@yatb/ui/select'
 import { commentThreads, anchorStartMs, type ReviewAnchor } from '../../shared/domain.ts'
-import { setVersionInHash } from '../route.ts'
+import { editHref, setVersionInHash } from '../route.ts'
 import { api } from '../api.ts'
 import { usePolled } from '../use-polled.ts'
 import { CommentCard } from './comment-card.tsx'
@@ -93,6 +93,7 @@ export function ReviewPage({ slug, version }: { slug: string; version?: number }
           <SelectTrigger aria-label="Draft version" size="sm"><SelectValue /></SelectTrigger>
           <SelectContent>{[...data.drafts].reverse().map((d) => <SelectItem key={d.id} value={String(d.version)}>v{d.version}{openByDraft.get(d.id) ? ` · ${openByDraft.get(d.id)} open` : ''}</SelectItem>)}</SelectContent>
         </Select>
+        {draft && <Button variant="outline" size="sm" asChild><a href={editHref(slug, draft.version)}><Scissors /> Edit v{draft.version}</a></Button>}
         <Button variant="outline" size="sm" onClick={() => void copyPrompt()}>{copied === 'copied' ? <Check /> : <Copy />} Copy prompt for Claude</Button>
         <span role="status" className="review-muted">{copied === 'copied' ? 'Copied' : copied === 'failed' ? 'Copy failed' : ''}</span>
       </div>

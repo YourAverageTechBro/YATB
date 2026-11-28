@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createMiddleware } from '../server/http.ts'
+import { createMedia } from '../server/media.ts'
 import { openStore } from '../server/store.ts'
 
 let server: Server
@@ -16,7 +17,7 @@ beforeAll(async () => {
   writeFileSync(join(dir, 'clip.mp4'), '0123456789')
   const store = openStore(join(dir, 'review.db'))
   draftId = store.postDraft({ slug: 'clip', file: join(dir, 'clip.mp4') }).draft.id
-  const middleware = createMiddleware(store)
+  const middleware = createMiddleware(store, createMedia(dir), dir)
   server = createServer((req, res) => middleware(req, res, () => res.writeHead(404).end()))
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`

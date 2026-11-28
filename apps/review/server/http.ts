@@ -1,8 +1,13 @@
+import { randomUUID } from 'node:crypto'
 import { createReadStream, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname } from 'node:path'
 import { ReviewError, parseStatus } from '../shared/domain.ts'
+import { cutsOf, editedDurationMs, fullClip, parseClips, type ExportJob } from '../shared/edl.ts'
+import { exportDir, type Media } from './media.ts'
 import type { Store } from './store.ts'
+
+type Context = Readonly<{ store: Store; media: Media; root: string; jobs: Map<string, ExportJob> }>
 
 type Next = () => void
 const MAX_JSON_BYTES = 64 * 1024
@@ -64,9 +69,56 @@ function serveMedia(store: Store, draftId: string, req: IncomingMessage, res: Se
   stream.pipe(res)
 }
 
-async function route(store: Store, req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+function requireDraft(store: Store, id: string) {
+  const draft = store.getDraft(id)
+  if (!draft) throw new ReviewError('draft not found', 404)
+  return draft
+}
+
+function startExport({ store, media, root, jobs }: Context, draftId: string, revision: number): string {
+  const draft = requireDraft(store, draftId)
+  const edl = store.getEdl(draftId, revision)
+  if (!edl) throw new ReviewError(`edit revision ${revision} not found`, 404)
+  const id = randomUUID()
+  jobs.set(id, { status: 'running', progress: 0 })
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
+  void media.render({
+    file: draft.filePath, clips: edl.clips, outDir: exportDir(draft.projectSlug, root),
+    name: `${draft.projectSlug}-v${draft.version}-r${edl.revision}-${stamp}.mp4`,
+    onProgress: (progress) => jobs.set(id, { status: 'running', progress }),
+  }).then((file) => {
+    const note = `Edited from v${draft.version} (edit r${edl.revision}): ${edl.clips.length} clips, ${(editedDurationMs(edl.clips) / 1000).toFixed(1)}s`
+    const posted = store.postDraft({ slug: draft.projectSlug, file, note })
+    jobs.set(id, { status: 'done', version: posted.draft.version, file })
+  }).catch((error: unknown) => jobs.set(id, { status: 'failed', error: error instanceof Error ? error.message : String(error) }))
+  return id
+}
+
+async function route(context: Context, req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+  const { store, media } = context
   const method = req.method ?? 'GET'
   let m: RegExpExecArray | null
+  if (method === 'GET' && (m = /^\/api\/drafts\/([^/]+)\/editor$/.exec(path))) {
+    const draft = requireDraft(store, m[1]!)
+    const analysis = await media.analysis(draft.filePath)
+    const edl = store.getEdl(draft.id) ?? { draftId: draft.id, revision: 0, clips: fullClip(analysis.probe.durationMs), createdAt: 0 }
+    return sendJson(res, 200, { ...analysis, edl, cuts: cutsOf(edl.clips, analysis.probe.durationMs) })
+  }
+  if (method === 'POST' && (m = /^\/api\/drafts\/([^/]+)\/edl$/.exec(path))) {
+    const draft = requireDraft(store, m[1]!)
+    const clips = parseClips((await readJson(req)).clips, (await media.probe(draft.filePath)).durationMs)
+    return sendJson(res, 201, store.saveEdl(draft.id, clips))
+  }
+  if (method === 'POST' && (m = /^\/api\/drafts\/([^/]+)\/export$/.exec(path))) {
+    const revision = (await readJson(req)).revision
+    if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) throw new ReviewError('revision must be a saved edit revision')
+    return sendJson(res, 202, { jobId: startExport(context, m[1]!, revision) })
+  }
+  if (method === 'GET' && (m = /^\/api\/exports\/([^/]+)$/.exec(path))) {
+    const job = context.jobs.get(m[1]!)
+    if (!job) throw new ReviewError('export not found', 404)
+    return sendJson(res, 200, job)
+  }
   if (method === 'GET' && path === '/api/projects') return sendJson(res, 200, store.listProjects())
   if (method === 'GET' && (m = /^\/api\/projects\/([^/]+)$/.exec(path))) return sendJson(res, 200, store.getProject(decodeURIComponent(m[1]!)))
   if (method === 'POST' && (m = /^\/api\/drafts\/([^/]+)\/comments$/.exec(path))) {
@@ -83,13 +135,14 @@ async function route(store: Store, req: IncomingMessage, res: ServerResponse, pa
   throw new ReviewError('not found', 404)
 }
 
-export function createMiddleware(store: Store) {
+export function createMiddleware(store: Store, media: Media, root: string) {
+  const context: Context = { store, media, root, jobs: new Map() }
   return (req: IncomingMessage, res: ServerResponse, next: Next): void => {
     const path = (req.url ?? '').split('?')[0] ?? ''
     const media = /^\/media\/([^/]+)$/.exec(path)
     if (media && (req.method === 'GET' || req.method === 'HEAD')) return serveMedia(store, media[1]!, req, res)
     if (!path.startsWith('/api/')) return next()
-    route(store, req, res, path).catch((error: unknown) => {
+    route(context, req, res, path).catch((error: unknown) => {
       const status = error instanceof ReviewError ? error.status : 500
       sendJson(res, status, { error: error instanceof Error ? error.message : 'internal error' })
     })
