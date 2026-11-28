@@ -85,6 +85,7 @@ body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--foreground);
 .ed-token[data-gap] { font: 500 11px 'Geist Mono Variable', monospace; color: var(--muted-foreground); border: 1px dashed var(--border); padding: 1px 5px; vertical-align: 2px; }
 .ed-token[data-cut] { color: var(--muted-foreground); text-decoration: line-through; text-decoration-color: var(--destructive); opacity: .55; }
 .ed-token[data-current] { background: var(--primary); color: var(--primary-foreground); opacity: 1; }
+.ed-token[data-cut][data-current] { background: transparent; color: var(--muted-foreground); outline: 1px solid var(--primary); }
 .ed-token[data-selected] { background: color-mix(in oklch, oklch(0.62 0.19 255) 30%, transparent); color: inherit; }
 .ed-cut-pill { font: 500 11px 'Geist Mono Variable', monospace; color: var(--muted-foreground); background: transparent; border: 1px solid color-mix(in oklch, var(--destructive) 45%, transparent); border-radius: 999px; padding: 0 8px; cursor: pointer; vertical-align: 2px; }
 .ed-cut-pill[data-selected] { background: color-mix(in oklch, oklch(0.62 0.19 255) 30%, transparent); }

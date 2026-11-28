@@ -54,17 +54,19 @@ export const Timeline = memo(function Timeline({ clips, durationMs, peaks, edite
   }, [])
 
   // React's onWheel is passive, so pinch and ctrl-wheel zoom need a native listener to cancel page zoom.
+  const zoomRef = useRef(zoomAround)
+  zoomRef.current = zoomAround
   useEffect(() => {
     const el = scroller.current
     if (!el) return
     const wheel = (event: WheelEvent) => {
       if (!event.ctrlKey && !event.metaKey) return
       event.preventDefault()
-      zoomAround(Math.exp(-event.deltaY * 0.01), event.clientX)
+      zoomRef.current(Math.exp(-event.deltaY * 0.01), event.clientX)
     }
     el.addEventListener('wheel', wheel, { passive: false })
     return () => el.removeEventListener('wheel', wheel)
-  })
+  }, [])
 
   function zoomAround(factor: number, clientX?: number) {
     const el = scroller.current

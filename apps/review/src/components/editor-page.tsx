@@ -151,8 +151,9 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
   }, [])
 
   const selectedSpan = selection && tokens.length > 0 ? wordSpan(tokens, selection.anchor, selection.focus) : null
-  const selectionHasCut = selection !== null && kept.slice(Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus) + 1).some((k) => !k)
-  const selectionHasKept = selection !== null && kept.slice(Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus) + 1).some(Boolean)
+  const selectedKept = selection ? kept.slice(Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus) + 1) : []
+  const selectionHasCut = selectedKept.some((k) => !k)
+  const selectionHasKept = selectedKept.some(Boolean)
 
   const cutSelection = useCallback(() => {
     if (!selectedSpan) return
