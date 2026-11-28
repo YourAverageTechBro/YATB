@@ -135,6 +135,55 @@ try {
   assert(await page.$$eval('.ed-transcript [data-i][data-cut]', (els) => els.length) < shrunkWords, 'extending brings the revealed words back into the transcript')
   await shot('04-timeline-trim')
 
+  // Blade (X) splits the last clip three times; Select (A) + click + Backspace deletes one piece.
+  await page.getByRole('button', { name: 'Fit timeline' }).click()
+  await page.waitForTimeout(400)
+  const beforeBlade = (await edl()).clips
+  await page.keyboard.press('x')
+  assert(await page.getByRole('button', { name: /Blade/ }).getAttribute('aria-pressed') === 'true', 'X switches the timeline to the blade tool')
+  const last = page.locator('.ed-clip').last()
+  const box = await last.boundingBox()
+  for (const f of [0.25, 0.5, 0.75]) {
+    const before = (await edl()).revision
+    await page.mouse.click(box.x + box.width * f, box.y + box.height / 2)
+    await page.getByText(`Saved r${before + 1}`).waitFor({ timeout: 10_000 })
+  }
+  const bladed = (await edl()).clips
+  const tail = bladed.slice(-4)
+  assert(bladed.length === beforeBlade.length + 3 && tail.every((c, i) => i === 0 || c.startMs === tail[i - 1].endMs), 'three blade clicks leave four touching clips')
+  assert(bladed.reduce((t, c) => t + c.endMs - c.startMs, 0) === beforeBlade.reduce((t, c) => t + c.endMs - c.startMs, 0), 'splitting keeps the edit the same length')
+  await shot('04b-blade-splits')
+  await page.keyboard.press('a')
+  assert(await page.getByRole('button', { name: /Select/ }).getAttribute('aria-pressed') === 'true', 'A switches back to the select tool')
+  const piece = page.locator('.ed-clip').nth(bladed.length - 3)
+  const pb = await piece.boundingBox()
+  await page.mouse.click(pb.x + pb.width / 2, pb.y + pb.height / 2)
+  assert(await piece.getAttribute('data-selected') !== null, 'clicking a clip in select mode selects it')
+  const cutBefore = await page.$$eval('.ed-transcript [data-i][data-cut]', (els) => els.length)
+  const revBefore = (await edl()).revision
+  await page.keyboard.press('Backspace')
+  await page.getByText(`Saved r${revBefore + 1}`).waitFor({ timeout: 10_000 })
+  const removed = (await edl()).clips
+  assert(removed.length === bladed.length - 1 && !removed.some((c) => c.startMs === tail[1].startMs), 'Backspace deletes exactly the selected clip')
+  assert(await page.$$eval('.ed-transcript [data-i][data-cut]', (els) => els.length) > cutBefore, "the deleted clip's words strike through in the transcript")
+  await shot('04c-clip-deleted')
+
+  // Playing across a blade split is seamless: no seek, time keeps advancing.
+  const seam = tail[3].startMs
+  await page.evaluate((ms) => { const v = document.querySelector('.ed-video video'); v.muted = true; v.currentTime = (ms - 1200) / 1000 }, seam)
+  await page.waitForTimeout(400)
+  await page.getByRole('button', { name: 'Play' }).click()
+  const seamSamples = await page.evaluate(async () => {
+    const v = document.querySelector('.ed-video video')
+    const out = []
+    const t0 = performance.now()
+    while (performance.now() - t0 < 2500) { out.push(v.currentTime * 1000); await new Promise((r) => setTimeout(r, 40)) }
+    v.pause()
+    return out
+  })
+  const steps = seamSamples.slice(1).map((t, i) => t - seamSamples[i])
+  assert(seamSamples[0] < seam && seamSamples.at(-1) > seam && steps.every((d) => d >= 0 && d < 250), `playback runs straight through the split at ${seam} ms`)
+
   // Live preview skips cuts.
   const clips = (await edl()).clips
   const gapStart = clips[0].endMs

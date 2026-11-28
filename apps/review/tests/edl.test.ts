@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cut, cutsOf, editedDurationMs, editedToSource, fullClip, isKept, layout, normalize, parseClips, playableSource, restore,
+  cut, cutsOf, editedDurationMs, removeClip, split, editedToSource, fullClip, isKept, layout, normalize, parseClips, playableSource, restore,
   sourceToEdited, textIn, tokensOf, trim, wordIndexAt, wordSpan, type Word,
 } from '../shared/edl.ts'
 
@@ -140,5 +140,40 @@ describe('pause tokens', () => {
     const clips = cut(fullClip(D), wordSpan(tokens, 4, 4), D)
     expect(clips).toEqual([{ startMs: 0, endMs: 3000 }, { startMs: 3500, endMs: D }])
     expect(cut(clips, wordSpan(tokens, 5, 5), D)).toEqual([{ startMs: 0, endMs: 3000 }])
+  })
+})
+
+describe('blade and select tools', () => {
+  it('a blade split keeps two touching clips that play as one', () => {
+    const clips = split(fullClip(D), 2500)
+    expect(clips).toEqual([{ startMs: 0, endMs: 2500 }, { startMs: 2500, endMs: D }])
+    expect(cutsOf(clips, D)).toEqual([])
+    expect(editedDurationMs(clips)).toBe(D)
+    expect(normalize(clips, D)).toEqual(clips)
+  })
+
+  it('refuses a split that would leave a sub-frame sliver, or one outside any clip', () => {
+    expect(split(fullClip(D), 10)).toEqual(fullClip(D))
+    expect(split([{ startMs: 0, endMs: 1000 }], 5000)).toEqual([{ startMs: 0, endMs: 1000 }])
+  })
+
+  it('deleting a split clip cuts exactly its media and its words', () => {
+    const clips = removeClip(split(split(fullClip(D), 1500), 2900), 1)
+    expect(clips).toEqual([{ startMs: 0, endMs: 1500 }, { startMs: 2900, endMs: D }])
+    expect(kept(clips)).toBe('so um great')
+  })
+
+  it('cutting words inside a split clip leaves the split alone', () => {
+    const clips = cut(split(fullClip(D), 5000), wordSpan(words, 1, 1), D)
+    expect(clips).toEqual([{ startMs: 0, endMs: 1000 }, { startMs: 1500, endMs: 5000 }, { startMs: 5000, endMs: D }])
+  })
+
+  it('restoring a deleted clip heals it into its neighbours', () => {
+    const clips = removeClip(split(split(fullClip(D), 1500), 2900), 1)
+    expect(restore(clips, { startMs: 1500, endMs: 2900 }, D)).toEqual(fullClip(D))
+  })
+
+  it('shrinking one side of a split opens a cut there', () => {
+    expect(trim(split(fullClip(D), 5000), 0, 'end', 4000, D)).toEqual([{ startMs: 0, endMs: 4000 }, { startMs: 5000, endMs: D }])
   })
 })

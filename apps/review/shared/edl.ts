@@ -1,6 +1,6 @@
 import { ReviewError } from './domain.ts'
 
-// All times are milliseconds in the source draft. Clips are sorted, disjoint, and never touch: touching clips merge.
+// All times are milliseconds in the source draft. Clips are sorted and never overlap; touching clips are a blade split.
 export type Span = Readonly<{ startMs: number; endMs: number }>
 export type Clip = Span
 export type Word = Span & Readonly<{ text: string }>
@@ -27,7 +27,7 @@ export function normalize(clips: readonly Span[], durationMs: number): Clip[] {
   const merged: Clip[] = []
   for (const clip of sorted) {
     const last = merged.at(-1)
-    if (last && clip.startMs <= last.endMs) merged[merged.length - 1] = { startMs: last.startMs, endMs: Math.max(last.endMs, clip.endMs) }
+    if (last && clip.startMs < last.endMs) merged[merged.length - 1] = { startMs: last.startMs, endMs: Math.max(last.endMs, clip.endMs) }
     else merged.push(clip)
   }
   return merged.filter((c) => c.endMs - c.startMs >= MIN_CLIP_MS)
@@ -40,19 +40,41 @@ export function cut(clips: readonly Clip[], span: Span, durationMs: number): Cli
   ]), durationMs)
 }
 
+// Restored media joins the clips it touches, so restoring a cut heals it into one clip.
 export function restore(clips: readonly Clip[], span: Span, durationMs: number): Clip[] {
-  return normalize([...clips, span], durationMs)
+  const apart = (c: Clip) => c.endMs < span.startMs || c.startMs > span.endMs
+  const joined = [span, ...clips.filter((c) => !apart(c))]
+  const healed = { startMs: Math.min(...joined.map((c) => c.startMs)), endMs: Math.max(...joined.map((c) => c.endMs)) }
+  return normalize([...clips.filter(apart), healed], durationMs)
 }
 
-// Edges move only into the gap beside the clip; reaching a neighbour merges the two. Shrinking past the other edge removes the clip.
+// Edges move only into the gap beside the clip; extending until it meets a neighbour merges the two. Shrinking past the other edge removes the clip.
 export function trim(clips: readonly Clip[], index: number, edge: Edge, toMs: number, durationMs: number): Clip[] {
   const clip = clips[index]
   if (!clip) return [...clips]
-  const lo = edge === 'start' ? (clips[index - 1]?.endMs ?? 0) : clip.startMs
-  const hi = edge === 'end' ? (clips[index + 1]?.startMs ?? durationMs) : clip.endMs
+  const neighbour = edge === 'start' ? clips[index - 1] : clips[index + 1]
+  const lo = edge === 'start' ? (neighbour?.endMs ?? 0) : clip.startMs
+  const hi = edge === 'end' ? (neighbour?.startMs ?? durationMs) : clip.endMs
   const at = Math.max(lo, Math.min(hi, toMs))
-  const next = edge === 'start' ? { startMs: at, endMs: clip.endMs } : { startMs: clip.startMs, endMs: at }
-  return normalize(clips.map((c, i) => (i === index ? next : c)), durationMs)
+  const moved = at !== (edge === 'start' ? clip.startMs : clip.endMs)
+  const meets = moved && neighbour !== undefined && at === (edge === 'start' ? neighbour.endMs : neighbour.startMs)
+  const next = edge === 'start'
+    ? { startMs: meets ? neighbour!.startMs : at, endMs: clip.endMs }
+    : { startMs: clip.startMs, endMs: meets ? neighbour!.endMs : at }
+  return normalize(clips.filter((c) => !meets || c !== neighbour).map((c) => (c === clip ? next : c)), durationMs)
+}
+
+// Blade: splits the clip under `sourceMs` into two touching clips, unless either half would be shorter than a frame.
+export function split(clips: readonly Clip[], sourceMs: number): Clip[] {
+  const index = clipIndexAt(clips, sourceMs)
+  const clip = clips[index]
+  const at = Math.round(sourceMs)
+  if (!clip || at - clip.startMs < MIN_CLIP_MS || clip.endMs - at < MIN_CLIP_MS) return [...clips]
+  return [...clips.slice(0, index), { startMs: clip.startMs, endMs: at }, { startMs: at, endMs: clip.endMs }, ...clips.slice(index + 1)]
+}
+
+export function removeClip(clips: readonly Clip[], index: number): Clip[] {
+  return clips.filter((_, i) => i !== index)
 }
 
 // The span a run of words occupies, including the pause after the last word, so cutting a sentence also cuts its trailing gap.
