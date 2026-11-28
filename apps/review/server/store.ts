@@ -7,6 +7,7 @@ import {
   ReviewError, anchorStartMs, canTransition, parseAnchor, parseBody, parseSlug,
   type Author, type Comment, type CommentStatus, type Draft, type Project, type ProjectDetail, type ProjectSummary, type ReviewAnchor,
 } from '../shared/domain.ts'
+import type { Clip, EdlRevision } from '../shared/edl.ts'
 
 const SCHEMA = `
 create table if not exists project (
@@ -35,6 +36,13 @@ create table if not exists comment (
   check ((parent_id is null) = (status is not null))
 );
 create index if not exists comment_draft on comment(draft_id);
+create table if not exists edl_revision (
+  draft_id text not null references draft(id),
+  revision integer not null,
+  clips text not null,
+  created_at integer not null,
+  primary key (draft_id, revision)
+);
 `
 
 type Row = Record<string, string | number | null>
@@ -87,6 +95,13 @@ export function openStore(path: string = defaultDbPath()) {
     return row && toDraft(row)
   }
 
+  function getEdl(draftId: string, revision?: number): EdlRevision | undefined {
+    const row = revision === undefined
+      ? one('select * from edl_revision where draft_id = ? order by revision desc limit 1', draftId)
+      : one('select * from edl_revision where draft_id = ? and revision = ?', draftId, revision)
+    return row && { draftId, revision: Number(row.revision), clips: JSON.parse(String(row.clips)) as Clip[], createdAt: Number(row.created_at) }
+  }
+
   function getComment(id: string): Comment {
     const row = one('select * from comment where id = ?', id)
     if (!row) throw new ReviewError('comment not found', 404)
@@ -132,7 +147,18 @@ export function openStore(path: string = defaultDbPath()) {
   return {
     close: () => db.close(),
     getDraft,
+    getEdl,
     findComment,
+
+    // Append-only so every edit, undo included, stays recoverable; callers validate clips against the media first.
+    saveEdl(draftId: string, clips: readonly Clip[]): EdlRevision {
+      return transaction(() => {
+        if (!getDraft(draftId)) throw new ReviewError('draft not found', 404)
+        db.prepare('insert into edl_revision (draft_id, revision, clips, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edl_revision where draft_id = ?')
+          .run(draftId, JSON.stringify(clips), Date.now(), draftId)
+        return getEdl(draftId)!
+      })
+    },
     setStatus: (id: string, to: CommentStatus) => transaction(() => setStatus(id, to)),
     addComment: (input: Parameters<typeof insertComment>[0]) => transaction(() => insertComment(input)),
 

@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { runCli } from '../server/cli.ts'
+import { createMedia } from '../server/media.ts'
 import { openStore, type Store } from '../server/store.ts'
 
 let dir: string
 let store: Store
-const cli = (...argv: string[]) => runCli(argv, { store, baseUrl: 'http://127.0.0.1:3002', cwd: dir })
+const cli = (...argv: string[]) => runCli(argv, { store, media: createMedia(dir), baseUrl: 'http://127.0.0.1:3002', cwd: dir })
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'review-flow-'))
@@ -64,6 +65,20 @@ describe('review loop', () => {
     expect(() => cli('reply', a.id.slice(0, 8), 'done')).toThrow(/cannot change status from resolved to addressed/)
     expect(store.findComment(a.id).status).toBe('resolved')
     expect(() => store.findComment('-')).toThrow()
+  })
+
+  it('edl reports the latest saved edit for agents, falling back to the uncut draft', () => {
+    cli('post', 'demo', 'cut.mp4')
+    const draft = store.getProject('demo').drafts[0]!
+    expect(JSON.parse(cli('edl', 'demo'))).toMatchObject({ version: 1, revision: 0, clips: [] })
+    store.saveEdl(draft.id, [{ startMs: 0, endMs: 1000 }])
+    store.saveEdl(draft.id, [{ startMs: 0, endMs: 1000 }, { startMs: 2000, endMs: 5000 }])
+    cli('post', 'demo', 'cut.mp4')
+    const edl = JSON.parse(cli('edl', 'demo'))
+    expect(edl).toMatchObject({ version: 1, revision: 2, editedDurationMs: 4000 })
+    expect(edl.clips).toEqual([{ sourceStartMs: 0, sourceEndMs: 1000, editedStartMs: 0 }, { sourceStartMs: 2000, sourceEndMs: 5000, editedStartMs: 1000 }])
+    expect(JSON.parse(cli('edl', 'demo', '--version', '2'))).toMatchObject({ version: 2, revision: 0 })
+    expect(() => cli('edl', 'demo', '--version', '9')).toThrow(/no v9/)
   })
 
   it('deleting a root removes its replies', () => {
