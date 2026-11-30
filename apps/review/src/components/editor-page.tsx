@@ -1,186 +1,231 @@
-import { ArrowLeft, Eye, EyeOff, Film, Pause, Play, Redo2, RotateCcw, Scissors, Undo2 } from 'lucide-react'
+import { ArrowLeft, Captions, Eye, EyeOff, Film, Pause, Pencil, Play, Redo2, RotateCcw, Scissors, Trash2, Undo2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@yatb/ui/button'
 import { Progress } from '@yatb/ui/progress'
-import { commentThreads, type Draft, type ProjectDetail } from '../../shared/domain.ts'
+import { Input } from '@yatb/ui/input'
+import { Textarea } from '@yatb/ui/textarea'
+import { formatTimestamp } from '../../shared/domain.ts'
 import {
-  clipIndexAt, cut, editedDurationMs, isKept, playableSource, removeClip, restore, sourceToEdited, split, tokensOf, trim, wordIndexAt, wordSpan,
-  type Analysis, type Clip, type Edge, type EdlRevision,
-} from '../../shared/edl.ts'
-import { api } from '../api.ts'
+  captionCues, correct, editedAt, insertSection, locate, moveSection, positionAt, removeOverlay, totalMs, upsertOverlay, withClips, wordText,
+  type Box, type Edit, type Overlay, type Pos,
+} from '../../shared/edit.ts'
+import { clipIndexAt, cut, editedDurationMs, fullClip, isKept, removeClip, restore, split, tokensOf, trim, wordIndexAt, wordSpan, type Edge, type Peaks, type Word } from '../../shared/edl.ts'
+import { api, type EditorPayload, type SourceInfo } from '../api.ts'
 import { setVersionInHash } from '../route.ts'
-import { usePolled } from '../use-polled.ts'
-import { Timeline, type Marker, type Tool } from './timeline.tsx'
-import { Transcript, type Selection } from './transcript.tsx'
+import { captionImage } from '../text-image.ts'
+import { AddMenu } from './add-menu.tsx'
+import { CAPTIONS_ID, Preview, outputFrame, overlayImage, type PreviewHandle } from './preview.tsx'
+import { Timeline, type ClipRef, type Marker, type Tool } from './timeline.tsx'
+import { Transcript, type Selection, type TranscriptSection } from './transcript.tsx'
 
-type History = Readonly<{ past: readonly (readonly Clip[])[]; present: readonly Clip[]; future: readonly (readonly Clip[])[] }>
+type History = Readonly<{ past: readonly Edit[]; present: Edit; future: readonly Edit[] }>
 type ExportState = Readonly<{ phase: 'idle' } | { phase: 'running'; progress: number } | { phase: 'done'; version: number } | { phase: 'failed'; error: string }>
-type EditorData = Analysis & Readonly<{ edl: EdlRevision }>
+// Held by value, so undo, redo, or an edit that moves the clip simply drops the selection.
+type SelectedClip = Readonly<{ section: number; startMs: number; endMs: number }>
 
-// Seek a little before a clip ends, so the frame after a cut point is never shown.
-const LOOKAHEAD_MS = 20
+const TEXT_MS = 3000
+const MEDIA_MS = 5000
 
 function isTyping(target: EventTarget | null): boolean {
-  return target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]') !== null
+  return target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"]') !== null
+}
+
+function pending(source: SourceInfo | undefined): boolean {
+  return source?.words?.status === 'pending' || source?.peaks?.status === 'pending'
 }
 
 export function EditorPage({ slug, version }: { slug: string; version?: number }) {
-  const { data, error } = usePolled(useCallback(() => api.project(slug), [slug]), slug)
-  const draft = data && (version === undefined ? data.drafts.at(-1) : data.drafts.find((d) => d.version === version))
-  if (!data) return <main className="review-home">{error ? <p role="alert" className="review-error">{error}</p> : <p className="review-muted">Loading…</p>}</main>
-  if (!draft) return <main className="review-home"><p className="review-muted">No draft v{version} in {slug}.</p></main>
-  return <Editor key={draft.id} project={data} draft={draft} />
-}
-
-function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
-  const slug = project.project.slug
-  const video = useRef<HTMLVideoElement>(null)
-  const [data, setData] = useState<EditorData>()
+  const preview = useRef<PreviewHandle>(null)
+  const [data, setData] = useState<EditorPayload>()
   const [loadError, setLoadError] = useState('')
+  const [reload, setReload] = useState(0)
   const [history, setHistory] = useState<History>()
   const [revision, setRevision] = useState(0)
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'failed'>('saved')
   const saving = useRef<Promise<unknown>>(Promise.resolve())
-  const [sourceMs, setSourceMs] = useState(0)
+  // The edit last confirmed by the server, so export renders exactly what is on screen.
+  const lastSaved = useRef<{ json: string; revision: number } | null>(null)
+  const [pos, setPos] = useState<Pos>({ section: 0, sourceMs: 0 })
   const [playing, setPlaying] = useState(false)
   const [selection, setSelection] = useState<Selection | null>(null)
+  const [selectedClip, setSelectedClip] = useState<SelectedClip | null>(null)
+  const [selectedOverlay, setSelectedOverlay] = useState<string | null>(null)
   const [showCuts, setShowCuts] = useState(true)
   const [exportState, setExportState] = useState<ExportState>({ phase: 'idle' })
   const [tool, setTool] = useState<Tool>('select')
-  // Held by value, so undo, redo, or an edit that moves the clip simply drops the selection.
-  const [selectedClip, setSelectedClip] = useState<Clip | null>(null)
+  const [latestVersion, setLatestVersion] = useState<number>()
+  const [title, setTitle] = useState(slug)
 
-  const durationMs = data?.probe.durationMs ?? 0
-  const clips = history?.present ?? []
-  const words = data?.words.status === 'ready' ? data.words.value : undefined
-  const tokens = useMemo(() => (words ? tokensOf(words, durationMs) : []), [words, durationMs])
-  const kept = useMemo(() => tokens.map((t) => isKept(clips, t)), [tokens, clips])
-  const current = wordIndexAt(tokens, sourceMs)
-  const editedMs = sourceToEdited(clips, sourceMs)
-  const selectedIndex = selectedClip ? clips.findIndex((c) => c.startMs === selectedClip.startMs && c.endMs === selectedClip.endMs) : -1
-  const markers = useMemo<Marker[]>(() => commentThreads(project.comments.filter((c) => c.draftId === draft.id))
-    .map(({ root }) => ({ id: root.id, anchor: root.anchor, body: root.body, status: root.status })), [project.comments, draft.id])
+  const edit = history?.present
+  const sources = useMemo(() => new Map((data?.sources ?? []).map((s) => [s.id, s])), [data])
+  const durations = useMemo(() => new Map([...sources].map(([id, s]) => [id, s.probe.durationMs])), [sources])
+  const labels = useMemo(() => new Map([...sources].map(([id, s]) => [id, s.label])), [sources])
+  const peaks = useMemo(() => new Map([...sources].flatMap(([id, s]) => (s.peaks?.status === 'ready' ? [[id, s.peaks.value] as [string, Peaks]] : []))), [sources])
+  const wordsBySource = useMemo(() => new Map([...sources].flatMap(([id, s]) => (s.words?.status === 'ready' ? [[id, s.words.value] as [string, Word[]]] : []))), [sources])
+  const cues = useMemo(() => (edit ? captionCues(edit, wordsBySource) : []), [edit, wordsBySource])
+  const [correcting, setCorrecting] = useState<string | null>(null)
+  const tokensBySource = useMemo(() => new Map([...wordsBySource].map(([id, w]) => [id, tokensOf(w, durations.get(id)!)])), [wordsBySource, durations])
 
-  // Poll the analysis until whisper and the waveform finish; the first payload also seeds the saved edit.
+  // Poll while whisper or the waveform still runs for any recording; the first payload seeds the edit.
   useEffect(() => {
     let stopped = false
     let timer: ReturnType<typeof setTimeout> | undefined
     async function load() {
       try {
-        const next = await api.editor(draft.id)
+        const [next, project] = await Promise.all([api.editor(slug, version), api.project(slug)])
         if (stopped) return
         setData(next)
-        setHistory((h) => h ?? { past: [], present: next.edl.clips, future: [] })
-        setRevision((r) => r || next.edl.revision)
-        if (next.words.status === 'pending' || next.peaks.status === 'pending') timer = setTimeout(load, 1500)
+        setLatestVersion(project.drafts.at(-1)?.version ?? 0)
+        setTitle(project.project.title)
+        setHistory((h) => h ?? { past: [], present: next.base.edit, future: [] })
+        setRevision((r) => r || next.base.revision)
+        if (next.base.revision > 0) lastSaved.current ??= { json: JSON.stringify(next.base.edit), revision: next.base.revision }
+        if (next.sources.some(pending)) timer = setTimeout(load, 1500)
       } catch (reason) {
         if (!stopped) setLoadError(reason instanceof Error ? reason.message : 'Could not load the editor.')
       }
     }
     void load()
     return () => { stopped = true; clearTimeout(timer) }
-  }, [draft.id])
+  }, [slug, version, reload])
 
-  const save = useCallback((next: readonly Clip[]) => {
+  // Word selections are indices into one section, so they mean nothing once the section list changes.
+  const dropStaleSelection = (from: Edit, to: Edit) => {
+    if (from.sections.map((s) => s.sourceId).join() !== to.sections.map((s) => s.sourceId).join()) setSelection(null)
+  }
+
+  const save = useCallback((next: Edit) => {
     setSaveState('saving')
-    saving.current = saving.current.then(() => api.saveEdl(draft.id, next)).then((saved) => {
+    saving.current = saving.current.then(() => api.saveEdit(slug, next)).then((saved) => {
+      lastSaved.current = { json: JSON.stringify(next), revision: saved.revision }
       setRevision(saved.revision)
       setSaveState('saved')
     }, () => setSaveState('failed'))
-  }, [draft.id])
+  }, [slug])
 
   const historyRef = useRef(history)
   historyRef.current = history
 
-  const commit = useCallback((next: readonly Clip[]) => {
-    const h = historyRef.current
-    if (!h || JSON.stringify(next) === JSON.stringify(h.present) || next.length === 0) return
-    setHistory({ past: [...h.past, h.present], present: next, future: [] })
-    save(next)
+  const apply = useCallback((from: Edit, updated: History) => {
+    historyRef.current = updated
+    setHistory(updated)
+    dropStaleSelection(from, updated.present)
+    save(updated.present)
   }, [save])
+
+  const commit = useCallback((next: Edit) => {
+    const h = historyRef.current
+    if (!h || JSON.stringify(next) === JSON.stringify(h.present) || next.sections.length === 0) return
+    apply(h.present, { past: [...h.past, h.present], present: next, future: [] })
+  }, [apply])
 
   const step = useCallback((direction: 'undo' | 'redo') => {
     const h = historyRef.current
     if (!h) return
     const target = direction === 'undo' ? h.past.at(-1) : h.future[0]
     if (!target) return
-    setHistory(direction === 'undo'
+    apply(h.present, direction === 'undo'
       ? { past: h.past.slice(0, -1), present: target, future: [h.present, ...h.future] }
       : { past: [...h.past, h.present], present: target, future: h.future.slice(1) })
-    save(target)
-  }, [save])
+  }, [apply])
 
-  const clipsRef = useRef(clips)
-  clipsRef.current = clips
-
-  const seek = useCallback((ms: number) => {
-    const media = video.current
-    if (!media) return
-    media.currentTime = ms / 1000
-    setSourceMs(ms)
-  }, [])
-
-  // While playing, jump over cut spans so the preview plays the edit without a render.
+  const editRef = useRef(edit)
+  const posSource = useRef<string>(undefined)
+  const pendingSeek = useRef<Pos | null>(null)
+  // When an edit removes or reorders the section under the playhead, follow the same recording moment to wherever it now plays.
   useEffect(() => {
-    if (!playing) return
-    let frame = 0
-    const tick = () => {
-      const media = video.current
-      if (!media) return
-      const at = media.currentTime * 1000
-      const list = clipsRef.current
-      const inside = clipIndexAt(list, at)
-      const target = inside < 0 ? playableSource(list, at) : clipIndexAt(list, at + LOOKAHEAD_MS) === inside ? at : playableSource(list, list[inside]!.endMs)
-      if (target === null) {
-        media.pause()
-        setSourceMs(list.at(-1)?.endMs ?? at)
-        return
-      }
-      // A blade split runs straight into the next clip, so seek only across a real cut.
-      const jump = target > at + LOOKAHEAD_MS
-      if (jump) media.currentTime = target / 1000
-      setSourceMs(jump ? target : at)
-      frame = requestAnimationFrame(tick)
+    const previous = editRef.current
+    editRef.current = edit
+    if (!edit || !previous || edit === previous) return
+    if (pendingSeek.current) {
+      preview.current?.seek(pendingSeek.current)
+      document.querySelectorAll('.ed-section')[pendingSeek.current.section]?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      pendingSeek.current = null
+      return
     }
-    frame = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(frame)
-  }, [playing])
+    if (edit.sections[pos.section]?.sourceId === posSource.current) return
+    const at = posSource.current ? locate(edit, posSource.current, pos.sourceMs) : null
+    preview.current?.seek(positionAt(edit, Math.min(at ?? editedAt(previous, pos), totalMs(edit))))
+  }, [edit])
 
-  const togglePlayback = useCallback(() => {
-    const media = video.current
-    if (!media) return
-    if (!media.paused) return media.pause()
-    const list = clipsRef.current
-    const from = playableSource(list, media.currentTime * 1000) ?? list[0]?.startMs ?? 0
-    media.currentTime = from / 1000
-    void media.play().catch(() => setPlaying(false))
+  const onPos = useCallback((next: Pos) => {
+    posSource.current = editRef.current?.sections[next.section]?.sourceId
+    setPos(next)
   }, [])
+  const seekSource = useCallback((section: number, sourceMs: number) => preview.current?.seek({ section, sourceMs }), [])
+  const seekEdited = useCallback((ms: number) => { if (editRef.current) preview.current?.seek(positionAt(editRef.current, ms)) }, [])
+  const togglePlayback = useCallback(() => preview.current?.toggle(), [])
 
-  const selectedSpan = selection && tokens.length > 0 ? wordSpan(tokens, selection.anchor, selection.focus) : null
-  const selectedKept = selection ? kept.slice(Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus) + 1) : []
+  const transcriptSections = useMemo<TranscriptSection[]>(() => (edit?.sections ?? []).map((section) => {
+    const source = sources.get(section.sourceId)
+    const tokens = tokensBySource.get(section.sourceId) ?? null
+    return {
+      label: source?.label ?? 'Missing source', keptMs: editedDurationMs(section.clips), durationMs: source?.probe.durationMs ?? 0, tokens,
+      status: !source?.words ? 'silent' : source.words.status, kept: tokens ? tokens.map((t) => isKept(section.clips, t)) : [],
+      texts: tokens ? tokens.map((t) => (t.gap || !edit ? t.text : wordText(edit, section.sourceId, t.word, t.text))) : [],
+      edited: tokens ? tokens.map((t) => !t.gap && edit?.corrections[section.sourceId]?.[String(t.word)] !== undefined) : [],
+    }
+  }), [edit, sources, tokensBySource])
+
+  const currentTokens = transcriptSections[pos.section]?.tokens
+  const current = useMemo(() => ({ section: pos.section, index: currentTokens ? wordIndexAt(currentTokens, pos.sourceMs) : -1 }), [pos.section, pos.sourceMs, currentTokens])
+  const editedMs = edit ? editedAt(edit, pos) : 0
+
+  const markers = useMemo<Marker[]>(() => !edit ? [] : (data?.markers ?? []).flatMap((m) => {
+    const startMs = locate(edit, m.sourceId, m.sourceMs)
+    if (startMs === null) return []
+    const endMs = m.endSourceMs === null ? null : locate(edit, m.sourceId, m.endSourceMs)
+    const cut = !edit.sections.some((s) => s.sourceId === m.sourceId && clipIndexAt(s.clips, m.sourceMs) >= 0)
+    return [{ id: m.id, startMs, endMs: endMs !== null && endMs > startMs ? endMs : null, body: m.body, status: m.status, cut }]
+  }), [edit, data?.markers])
+
+  const selectedSection = selection && edit?.sections[selection.section]
+  const selectedTokens = selection ? transcriptSections[selection.section]?.tokens : null
+  const selectedSpan = selection && selectedTokens?.length ? wordSpan(selectedTokens, selection.anchor, selection.focus) : null
+  const [lo, hi] = selection ? [Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus)] : [0, -1]
+  const selectedKept = selection ? (transcriptSections[selection.section]?.kept ?? []).slice(lo, hi + 1) : []
   const selectionHasCut = selectedKept.some((k) => !k)
   const selectionHasKept = selectedKept.some(Boolean)
+  const clipRef = selectedClip && edit ? (() => {
+    const index = edit.sections[selectedClip.section]?.clips.findIndex((c) => c.startMs === selectedClip.startMs && c.endMs === selectedClip.endMs) ?? -1
+    return index >= 0 ? { section: selectedClip.section, index } : null
+  })() : null
+  const overlay = edit?.overlays.find((o) => o.id === selectedOverlay)
+
+  const editSection = useCallback((section: number, change: (clips: Edit['sections'][number]['clips'], durationMs: number) => Edit['sections'][number]['clips']) => {
+    const e = editRef.current
+    const s = e?.sections[section]
+    if (!e || !s) return
+    commit(withClips(e, section, change(s.clips, durations.get(s.sourceId) ?? 0)))
+  }, [commit, durations])
 
   const cutSelection = useCallback(() => {
-    if (!selectedSpan) return
-    commit(cut(clips, selectedSpan, durationMs))
+    if (!selection || !selectedSpan) return
+    editSection(selection.section, (clips, d) => cut(clips, selectedSpan, d))
     setSelection(null)
-  }, [selectedSpan, clips, durationMs, commit])
+  }, [selection, selectedSpan, editSection])
 
   const restoreSelection = useCallback(() => {
-    if (!selectedSpan) return
-    commit(restore(clips, selectedSpan, durationMs))
+    if (!selection || !selectedSpan) return
+    editSection(selection.section, (clips, d) => restore(clips, selectedSpan, d))
     setSelection(null)
-  }, [selectedSpan, clips, durationMs, commit])
+  }, [selection, selectedSpan, editSection])
 
   const selectWords = useCallback((next: Selection | null) => {
     setSelection(next)
-    if (next) setSelectedClip(null)
+    setCorrecting(null)
+    if (next) { setSelectedClip(null); setSelectedOverlay(null) }
   }, [])
 
-  const selectClip = useCallback((index: number | null) => {
-    setSelectedClip(index === null ? null : clipsRef.current[index] ?? null)
-    if (index !== null) setSelection(null)
+  const selectClip = useCallback((ref: ClipRef | null) => {
+    const clip = ref && editRef.current?.sections[ref.section]?.clips[ref.index]
+    setSelectedClip(ref && clip ? { section: ref.section, startMs: clip.startMs, endMs: clip.endMs } : null)
+    if (ref) { setSelection(null); setSelectedOverlay(null) }
+  }, [])
+
+  const selectOverlay = useCallback((id: string | null) => {
+    setSelectedOverlay(id)
+    if (id) { setSelection(null); setSelectedClip(null) }
   }, [])
 
   const chooseTool = useCallback((next: Tool) => {
@@ -188,15 +233,79 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
     if (next === 'blade') setSelectedClip(null)
   }, [])
 
-  const splitAt = useCallback((at: number) => commit(split(clipsRef.current, at)), [commit])
+  const splitAt = useCallback((ms: number) => {
+    const e = editRef.current
+    if (!e) return
+    const at = positionAt(e, ms)
+    editSection(at.section, (clips) => split(clips, at.sourceMs))
+  }, [editSection])
 
   const deleteClip = useCallback(() => {
-    if (selectedIndex < 0) return
-    commit(removeClip(clipsRef.current, selectedIndex))
+    if (!clipRef) return
+    editSection(clipRef.section, (clips) => removeClip(clips, clipRef.index))
     setSelectedClip(null)
-  }, [selectedIndex, commit])
+  }, [clipRef, editSection])
 
-  const onTrim = useCallback((index: number, edge: Edge, toMs: number) => commit(trim(clipsRef.current, index, edge, toMs, durationMs)), [commit, durationMs])
+  const onTrim = useCallback((ref: ClipRef, edge: Edge, toMs: number) => editSection(ref.section, (clips, d) => trim(clips, ref.index, edge, toMs, d)), [editSection])
+
+  const setOverlay = useCallback((id: string, change: (o: Overlay) => Overlay) => {
+    const e = editRef.current
+    const o = e?.overlays.find((x) => x.id === id)
+    if (e && o) commit(upsertOverlay(e, change(o)))
+  }, [commit])
+  const onOverlayTime = useCallback((id: string, atMs: number, durationMs: number) => setOverlay(id, (o) => ({ ...o, atMs, durationMs })), [setOverlay])
+  const onOverlayBox = useCallback((id: string, box: Box) => {
+    const e = editRef.current
+    if (id === CAPTIONS_ID) { if (e) commit({ ...e, captions: { ...e.captions, box } }) } else setOverlay(id, (o) => ({ ...o, box }))
+  }, [commit, setOverlay])
+
+  const setCaptions = useCallback((on: boolean) => {
+    const e = editRef.current
+    if (e) commit({ ...e, captions: { ...e.captions, on } })
+    if (!on) setSelectedOverlay((id) => (id === CAPTIONS_ID ? null : id))
+  }, [commit])
+
+  const deleteOverlay = useCallback(() => {
+    const e = editRef.current
+    if (!e || !selectedOverlay) return
+    if (selectedOverlay === CAPTIONS_ID) return setCaptions(false)
+    commit(removeOverlay(e, selectedOverlay))
+    setSelectedOverlay(null)
+  }, [commit, selectedOverlay, setCaptions])
+
+  // The spoken words in the selection: correcting them changes the script text and the captions, never the timing.
+  const selectedWords = selectedTokens ? selectedTokens.slice(lo, hi + 1).filter((t) => !t.gap) : []
+  const startCorrecting = useCallback(() => {
+    if (!selection || !edit || selectedWords.length === 0) return
+    const sourceId = edit.sections[selection.section]!.sourceId
+    setCorrecting(selectedWords.map((t) => wordText(edit, sourceId, t.word, t.text)).filter(Boolean).join(' '))
+  }, [selection, edit, selectedWords])
+  function applyCorrection(text: string) {
+    if (!selection || !edit) return
+    commit(correct(edit, edit.sections[selection.section]!.sourceId, selectedWords.map((t) => t.word), text))
+    setCorrecting(null)
+    setSelection(null)
+  }
+
+  function addToScript(source: SourceInfo) {
+    if (!edit) return
+    const at = Math.min(pos.section + 1, edit.sections.length)
+    // The playhead moves to the new section once its video exists.
+    pendingSeek.current = { section: at, sourceMs: 0 }
+    commit(insertSection(edit, at, { sourceId: source.id, clips: fullClip(source.probe.durationMs) }))
+  }
+
+  function addOverlay(content: Overlay['content'], durationMs: number, box: Box) {
+    if (!edit) return
+    const id = crypto.randomUUID()
+    commit(upsertOverlay(edit, { id, atMs: Math.round(editedMs), durationMs, box, content }))
+    selectOverlay(id)
+  }
+
+  async function importSource(file: string, label: string) {
+    await api.addSource(slug, file, label || undefined)
+    setReload((n) => n + 1)
+  }
 
   useEffect(() => {
     function keyDown(event: KeyboardEvent) {
@@ -206,25 +315,35 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
       if (mod && key === 'z') { step(event.shiftKey ? 'redo' : 'undo'); event.preventDefault(); return }
       if (mod && key === 'y') { step('redo'); event.preventDefault(); return }
       if (mod || event.altKey) return
+      const remove = key === 'backspace' || key === 'delete'
       if (key === ' ' && !(event.target instanceof Element && event.target.closest('button, a'))) { togglePlayback(); event.preventDefault() }
-      else if ((key === 'backspace' || key === 'delete') && selection) { cutSelection(); event.preventDefault() }
-      else if ((key === 'backspace' || key === 'delete') && selectedIndex >= 0) { deleteClip(); event.preventDefault() }
+      else if (remove && selection) { cutSelection(); event.preventDefault() }
+      else if (remove && clipRef) { deleteClip(); event.preventDefault() }
+      else if (remove && selectedOverlay) { deleteOverlay(); event.preventDefault() }
       else if (key === 'r' && selection && selectionHasCut) { restoreSelection(); event.preventDefault() }
+      else if (key === 'enter' && selection) { startCorrecting(); event.preventDefault() }
       else if (key === 'x') chooseTool('blade')
       else if (key === 'a') chooseTool('select')
-      else if (key === 'escape') { setSelection(null); setSelectedClip(null) }
+      else if (key === 'escape') { setSelection(null); setSelectedClip(null); setSelectedOverlay(null) }
     }
     window.addEventListener('keydown', keyDown)
     return () => window.removeEventListener('keydown', keyDown)
-  }, [step, togglePlayback, cutSelection, restoreSelection, deleteClip, chooseTool, selection, selectionHasCut, selectedIndex])
+  }, [step, togglePlayback, cutSelection, restoreSelection, startCorrecting, deleteClip, deleteOverlay, chooseTool, selection, selectionHasCut, clipRef, selectedOverlay])
 
   async function startExport() {
+    if (!edit) return
     setExportState({ phase: 'running', progress: 0 })
     try {
       await saving.current
-      let saved = revision
-      if (saved === 0) saved = (await api.saveEdl(draft.id, clips)).revision
-      const { jobId } = await api.startExport(draft.id, saved)
+      const json = JSON.stringify(edit)
+      const saved = lastSaved.current?.json === json ? lastSaved.current.revision : (await api.saveEdit(slug, edit)).revision
+      lastSaved.current = { json, revision: saved }
+      setRevision(saved)
+      setSaveState('saved')
+      const width = outputFrame(edit, sources).width
+      const text = Object.fromEntries(edit.overlays.flatMap((o) => { const url = overlayImage(o, width); return url ? [[o.id, url]] : [] }))
+      const captionWidth = edit.captions.box.w * width
+      const { jobId } = await api.startExport(slug, saved, text, { cues: cues.map((c) => captionImage(c.text, captionWidth)), blank: captionImage('', captionWidth) })
       for (;;) {
         await new Promise((done) => setTimeout(done, 1000))
         const job = await api.exportJob(jobId)
@@ -236,57 +355,88 @@ function Editor({ project, draft }: { project: ProjectDetail; draft: Draft }) {
     }
   }
 
-  const latest = project.drafts.at(-1)!
   return <main className="ed-page">
     <header className="ed-header">
       <div className="ed-title">
-        <Button variant="ghost" size="sm" asChild><a href={`#/p/${slug}?v=${draft.version}`}><ArrowLeft /> Review</a></Button>
-        <h1>{project.project.title}</h1>
-        <span className="review-muted">Editing v{draft.version}{latest.version > draft.version ? ` · v${latest.version} is newer` : ''}</span>
+        <Button variant="ghost" size="sm" asChild><a href={`#/p/${slug}${version ? `?v=${version}` : ''}`}><ArrowLeft /> Review</a></Button>
+        <h1>{title}</h1>
+        <span className="review-muted">Script edit{version ? ` · opened from v${version}` : ''}</span>
       </div>
       <div className="ed-actions">
         <span className="review-muted" role="status">{saveState === 'saving' ? 'Saving…' : saveState === 'failed' ? 'Save failed' : revision > 0 ? `Saved r${revision}` : 'No edits yet'}</span>
         <Button variant="ghost" size="icon-sm" aria-label="Undo" title="Undo (⌘Z)" disabled={!history?.past.length} onClick={() => step('undo')}><Undo2 /></Button>
         <Button variant="ghost" size="icon-sm" aria-label="Redo" title="Redo (⇧⌘Z)" disabled={!history?.future.length} onClick={() => step('redo')}><Redo2 /></Button>
+        <AddMenu sources={data?.sources ?? []} onScript={addToScript}
+          onOverlay={(source) => {
+            const aspect = source.probe.width / source.probe.height
+            const frame = edit ? outputFrame(edit, sources) : { width: 1080, height: 1920 }
+            const w = Math.min(0.6, 0.6 * (frame.height / frame.width) * aspect)
+            addOverlay({ kind: 'media', sourceId: source.id, offsetMs: 0 }, source.kind === 'video' ? Math.min(MEDIA_MS, source.probe.durationMs) : MEDIA_MS, { x: (1 - w) / 2, y: 0.08, w })
+          }}
+          onText={() => addOverlay({ kind: 'text', text: 'Your text here' }, TEXT_MS, { x: 0.1, y: 0.3, w: 0.8 })}
+          onImport={importSource} />
+        <Button variant={edit?.captions.on ? 'secondary' : 'outline'} size="sm" aria-pressed={edit?.captions.on ?? false} disabled={!edit} onClick={() => edit && setCaptions(!edit.captions.on)}><Captions /> Captions</Button>
         <Button variant="outline" size="sm" onClick={() => setShowCuts((s) => !s)}>{showCuts ? <EyeOff /> : <Eye />} {showCuts ? 'Collapse cuts' : 'Show cuts'}</Button>
         {exportState.phase === 'running'
           ? <div className="ed-export-progress"><Progress value={exportState.progress * 100} aria-label="Export progress" /><span className="review-muted">Rendering {Math.round(exportState.progress * 100)}%</span></div>
           : exportState.phase === 'done'
             ? <Button size="sm" onClick={() => setVersionInHash(slug, exportState.version)}><Film /> Open v{exportState.version}</Button>
-            : <Button size="sm" disabled={!history} onClick={() => void startExport()}><Film /> Export as v{latest.version + 1}</Button>}
+            : <Button size="sm" disabled={!history || latestVersion === undefined} onClick={() => void startExport()}><Film /> Export as v{(latestVersion ?? 0) + 1}</Button>}
       </div>
     </header>
     {exportState.phase === 'failed' && <p role="alert" className="review-error ed-banner">{exportState.error}</p>}
     {loadError && <p role="alert" className="review-error ed-banner">{loadError}</p>}
+    {data?.missing.map((m) => <p key={m.id} role="alert" className="review-error ed-banner">Can't read {m.label} ({m.filePath}). Its sections and overlays are left out until the file is back.</p>)}
     <div className="ed-main">
       <section className="ed-left" aria-label="Transcript editor">
         <div className="ed-selection-bar" data-active={selection !== null || undefined}>
-          {selection
+          {selection && correcting !== null
+            ? <div className="ed-correct">
+              <Input aria-label="Corrected text" autoFocus value={correcting} onChange={(event) => setCorrecting(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') { applyCorrection(correcting); event.preventDefault() }
+                  if (event.key === 'Escape') { setCorrecting(null); event.preventDefault() }
+                }} />
+              <Button size="sm" onClick={() => applyCorrection(correcting)}>Apply</Button>
+              <span className="review-muted">Changes the words and captions, not the timing</span>
+            </div>
+            : selection
             ? <>
               <Button size="sm" variant="outline" disabled={!selectionHasKept} onClick={cutSelection}><Scissors /> Cut <kbd>⌫</kbd></Button>
               <Button size="sm" variant="outline" disabled={!selectionHasCut} onClick={restoreSelection}><RotateCcw /> Restore <kbd>R</kbd></Button>
-              <span className="review-muted">{Math.abs(selection.focus - selection.anchor) + 1} selected · Esc to clear</span>
+              <Button size="sm" variant="outline" disabled={selectedWords.length === 0} onClick={startCorrecting}><Pencil /> Edit text <kbd>⏎</kbd></Button>
+              <span className="review-muted">{Math.abs(selection.focus - selection.anchor) + 1} selected in {selectedSection ? labels.get(selectedSection.sourceId) : ''} · Esc to clear</span>
             </>
-            : <span className="review-muted">Drag across words (or double-click one) to select. Delete cuts them. Click a word to jump there.</span>}
+            : <span className="review-muted">The full script of every recording, and the source of the captions. Select words to cut (⌫), restore (R), or fix their text (⏎). Click a word to jump there.</span>}
         </div>
-        {data?.words.status === 'failed' ? <p role="alert" className="review-error ed-pad">Transcription failed: {data.words.error}</p>
-          : !words ? <div className="ed-pad ed-transcribing"><span className="ed-spinner" aria-hidden="true" /> <span className="review-muted">Transcribing with whisper… word timings are cached after the first run.</span></div>
-          : <Transcript tokens={tokens} kept={kept} current={current} follow={playing} selection={selection} showCuts={showCuts} onSelect={selectWords} onSeek={seek} />}
+        {edit && <Transcript sections={transcriptSections} current={current} follow={playing} selection={selection} showCuts={showCuts}
+          onSelect={selectWords} onSeek={seekSource} onMoveSection={(from, to) => edit && commit(moveSection(edit, from, to))}
+          onRemoveSection={(s) => edit && commit(withClips(edit, s, []))} />}
       </section>
       <section className="ed-right" aria-label="Preview">
-        <div className="ed-video">
-          <video ref={video} src={`/media/${draft.id}`} preload="auto" playsInline onClick={togglePlayback}
-            onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-            onSeeked={(event) => { if (event.currentTarget.paused) setSourceMs(event.currentTarget.currentTime * 1000) }} />
-        </div>
+        {edit && <Preview ref={preview} edit={edit} sources={sources} pos={pos} cues={cues} playing={playing} selectedOverlay={selectedOverlay}
+          onPos={onPos} onPlaying={setPlaying} onSelectOverlay={selectOverlay} onOverlayBox={onOverlayBox} />}
+        {selectedOverlay === CAPTIONS_ID && <div className="ed-inspector" aria-label="Captions">
+          <span>Captions</span>
+          <span className="review-muted">Generated from the script. Fix a word by selecting it and pressing ⏎. Drag on the video to move, corner to resize.</span>
+          <Button variant="ghost" size="sm" onClick={() => setCaptions(false)}><Trash2 /> Hide captions</Button>
+        </div>}
+        {overlay && <div className="ed-inspector" aria-label="Overlay">
+          {overlay.content.kind === 'text'
+            ? <Textarea aria-label="Overlay text" key={`${overlay.id}:${overlay.content.text}`} defaultValue={overlay.content.text} rows={2}
+              onBlur={(event) => { const text = event.currentTarget.value.trim(); if (text) setOverlay(overlay.id, (o) => ({ ...o, content: { kind: 'text', text } })) }} />
+            : <span>{labels.get(overlay.content.sourceId)}</span>}
+          <span className="review-muted">{formatTimestamp(overlay.atMs)}–{formatTimestamp(overlay.atMs + overlay.durationMs)} · drag on the video to move, corner to resize</span>
+          <Button variant="ghost" size="sm" onClick={deleteOverlay}><Trash2 /> Delete overlay</Button>
+        </div>}
         <div className="ed-transport">
           <Button variant="outline" size="icon" aria-label={playing ? 'Pause' : 'Play'} title="Play / pause (Space)" onClick={togglePlayback}>{playing ? <Pause /> : <Play />}</Button>
-          <div className="review-muted">Plays the edit live, skipping cuts. {(editedDurationMs(clips) / 1000).toFixed(1)}s of {(durationMs / 1000).toFixed(1)}s kept.</div>
+          <div className="review-muted">Plays the edit live from the original recordings. {edit ? `${(totalMs(edit) / 1000).toFixed(1)}s across ${edit.sections.length} section${edit.sections.length === 1 ? '' : 's'}.` : ''}</div>
         </div>
       </section>
     </div>
-    <Timeline tool={tool} selectedClip={selectedIndex} onTool={chooseTool} onSelectClip={selectClip} onSplit={splitAt} onDeleteClip={deleteClip}
-      clips={clips} durationMs={durationMs} peaks={data?.peaks.status === 'ready' ? data.peaks.value : undefined}
-      editedMs={editedMs} follow={playing} markers={markers} onSeek={seek} onTrim={onTrim} />
+    {edit && <Timeline edit={edit} durations={durations} peaks={peaks} labels={labels} tool={tool} selectedClip={clipRef} selectedOverlay={selectedOverlay}
+      onTool={chooseTool} onSelectClip={selectClip} onSelectOverlay={selectOverlay} onSplit={splitAt} onDeleteClip={deleteClip} onTrim={onTrim} onOverlayTime={onOverlayTime}
+      editedMs={editedMs} follow={playing} markers={markers} onSeek={seekEdited} />}
   </main>
 }

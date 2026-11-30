@@ -1,17 +1,20 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { ReviewError } from '../shared/domain.ts'
-import type { Analysis, Clip, Job, Peaks, Probe, Word } from '../shared/edl.ts'
+import { captionCues, type Cue, type Edit, type Source, type SourceKind } from '../shared/edit.ts'
+import type { Clip, Job, Peaks, Probe, Word } from '../shared/edl.ts'
 
 const run = promisify(execFile)
 // A disfluent, punctuated prompt keeps whisper verbatim (false starts, repeats) while restoring casing and punctuation.
 const WHISPER_PROMPT = 'Um, so, uh, I- I think, like, the the thing is... Yeah. So, um, okay.'
 
 
+// Bump the version when Probe gains fields, so older cached probes are re-read.
+const PROBE_CACHE = 'probe-v2.json'
 const PEAKS_PER_SECOND = 100
 const PEAK_SAMPLE_RATE = 8000
 // Overlap at each join; the outgoing clip's audio runs this much long so the crossfade costs no duration.
@@ -20,6 +23,13 @@ const CROSSFADE_S = 0.012
 export function cacheKey(file: string): string {
   const { size, mtimeMs } = statSync(file)
   return createHash('sha1').update(`${file}\0${size}\0${mtimeMs}`).digest('hex').slice(0, 16)
+}
+
+// Refuses a file ffprobe cannot read as video or an image before it becomes a source, so one bad import cannot break a project.
+export function assertMedia(file: string): void {
+  let streams = ''
+  try { streams = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', file], { encoding: 'utf8' }) } catch { /* reported below */ }
+  if (!streams.split('\n').includes('video')) throw new ReviewError(`${file} is not a video or image ffprobe can read`, 422)
 }
 
 export function whisperModel(): string | undefined {
@@ -68,30 +78,106 @@ function snap(ms: number, probe: Probe): number {
   return Math.round(ms / frameMs) * frameMs
 }
 
-// Video keeps whole frames on a constant-rate grid; audio is trimmed per clip and crossfaded so joins never click.
-export function exportFilter(clips: readonly Clip[], probe: Probe): string {
+export type RenderSource = Readonly<{ filePath: string; kind: SourceKind; probe: Probe }>
+export type ExportPlan = Readonly<{ inputs: readonly (readonly string[])[]; filter: string; durationMs: number }>
+
+const even = (n: number) => Math.max(2, Math.round(n / 2) * 2)
+const s6 = (ms: number) => (ms / 1000).toFixed(6)
+
+// One script section: whole frames on the source's constant-rate grid, scaled into the output frame, with per-clip audio
+// crossfaded so joins never click. Returns the section's length after snapping.
+function sectionGraph(lines: string[], input: number, clips: readonly Clip[], probe: Probe, out: Probe): number {
   const frameS = probe.fpsDen / probe.fpsNum
   const spans = clips.map((c) => [snap(c.startMs, probe) / 1000, snap(c.endMs, probe) / 1000] as const).filter(([s, e]) => e > s)
   if (spans.length === 0) throw new ReviewError('nothing left to export')
   const eps = frameS / 2
   const select = spans.map(([s, e]) => `gte(t,${(s - eps).toFixed(6)})*lt(t,${(e - eps).toFixed(6)})`).join('+')
-  const lines = [`[0:v]fps=${probe.fpsNum}/${probe.fpsDen},select='${select}',setpts=N/FRAME_RATE/TB[v]`]
-  if (!probe.hasAudio) return lines.join(';\n')
+  const W = even(out.width)
+  const H = even(out.height)
+  const refps = probe.fpsNum * out.fpsDen === out.fpsNum * probe.fpsDen ? '' : `,fps=${out.fpsNum}/${out.fpsDen}`
+  lines.push(`[${input}:v]fps=${probe.fpsNum}/${probe.fpsDen},select='${select}',setpts=N/FRAME_RATE/TB${refps},scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v${input}]`)
+  const lengthS = spans.reduce((sum, [s, e]) => sum + e - s, 0)
+  const tag = `s${input}`
+  if (!probe.hasAudio) {
+    lines.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${lengthS.toFixed(6)}[a${input}]`)
+    return lengthS * 1000
+  }
   const durationS = probe.durationMs / 1000
   const n = spans.length
-  lines.push(n === 1 ? '[0:a]anull[as0]' : `[0:a]asplit=${n}${spans.map((_, i) => `[as${i}]`).join('')}`)
+  lines.push(n === 1 ? `[${input}:a]anull[${tag}as0]` : `[${input}:a]asplit=${n}${spans.map((_, i) => `[${tag}as${i}]`).join('')}`)
   spans.forEach(([s, e], i) => {
     const end = i < n - 1 ? Math.min(durationS, e + CROSSFADE_S) : e
-    lines.push(`[as${i}]atrim=start=${s.toFixed(6)}:end=${end.toFixed(6)},asetpts=PTS-STARTPTS[a${i}]`)
+    lines.push(`[${tag}as${i}]atrim=start=${s.toFixed(6)}:end=${end.toFixed(6)},asetpts=PTS-STARTPTS[${tag}a${i}]`)
   })
-  let previous = 'a0'
+  let previous = `${tag}a0`
   for (let i = 1; i < n; i++) {
-    const out = i === n - 1 ? 'a' : `x${i}`
-    lines.push(`[${previous}][a${i}]acrossfade=d=${CROSSFADE_S}:c1=tri:c2=tri[${out}]`)
-    previous = out
+    lines.push(`[${previous}][${tag}a${i}]acrossfade=d=${CROSSFADE_S}:c1=tri:c2=tri[${tag}x${i}]`)
+    previous = `${tag}x${i}`
   }
-  if (n === 1) lines.push('[a0]anull[a]')
-  return lines.join(';\n')
+  lines.push(`[${previous}]aformat=sample_rates=48000:channel_layouts=stereo[a${input}]`)
+  return lengthS * 1000
+}
+
+// An ffconcat playlist of caption images: transparent blank between cues, each cue's image for exactly its time.
+export function captionPlaylist(cues: readonly Cue[], durationMs: number, cueFile: (index: number) => string, blankFile: string): string {
+  const lines = ['ffconcat version 1.0']
+  const show = (file: string, ms: number) => { if (ms > 0) lines.push(`file '${file}'`, `duration ${s6(ms)}`) }
+  let at = 0
+  cues.forEach((cue, i) => {
+    show(blankFile, cue.atMs - at)
+    show(cueFile(i), cue.endMs - Math.max(at, cue.atMs))
+    at = Math.max(at, cue.endMs)
+  })
+  show(blankFile, durationMs - at)
+  // The concat demuxer drops the last entry's duration unless the file is listed once more.
+  lines.push(`file '${blankFile}'`)
+  return lines.join('\n') + '\n'
+}
+
+// The output takes the first section's frame size and rate. Sections play in order; overlays draw on top in list order.
+export function exportPlan(edit: Edit, sources: ReadonlyMap<string, RenderSource>, textImages: ReadonlyMap<string, string>, captionPlaylistFile: string | null = null): ExportPlan {
+  const source = (id: string) => {
+    const found = sources.get(id)
+    if (!found) throw new ReviewError(`source ${id} is not in this project`, 422)
+    return found
+  }
+  if (edit.sections.length === 0) throw new ReviewError('nothing left to export')
+  const out = source(edit.sections[0]!.sourceId).probe
+  const W = even(out.width)
+  const H = even(out.height)
+  const inputs: string[][] = []
+  const lines: string[] = []
+  let durationMs = 0
+  for (const section of edit.sections) {
+    const { filePath, probe } = source(section.sourceId)
+    durationMs += sectionGraph(lines, inputs.push(['-i', filePath]) - 1, section.clips, probe, out)
+  }
+  const n = edit.sections.length
+  lines.push(`${edit.sections.map((_, i) => `[v${i}][a${i}]`).join('')}concat=n=${n}:v=1:a=1[base][a]`)
+  let base = 'base'
+  edit.overlays.forEach((overlay, j) => {
+    const width = even(overlay.box.w * W)
+    const at = s6(overlay.atMs)
+    const media = overlay.content.kind === 'media' ? source(overlay.content.sourceId) : null
+    const still = media ? (media.kind === 'image' ? media.filePath : null) : textImages.get(overlay.id)
+    if (still === undefined) throw new ReviewError('text overlays need their rendered image; export from the editor', 422)
+    const input = still ? inputs.push(['-loop', '1', '-t', s6(overlay.durationMs), '-i', still]) - 1 : inputs.push(['-i', media!.filePath]) - 1
+    const trim = still || overlay.content.kind !== 'media' ? '' : `trim=start=${s6(overlay.content.offsetMs)}:duration=${s6(overlay.durationMs)},`
+    const chain = `${trim}scale=${width}:-2`
+    lines.push(`[${input}:v]${chain},format=yuva420p,setpts=PTS-STARTPTS+${at}/TB[o${j}]`)
+    const next = j === edit.overlays.length - 1 && !captionPlaylistFile ? 'v' : `ov${j}`
+    lines.push(`[${base}][o${j}]overlay=x=${Math.round(overlay.box.x * W)}:y=${Math.round(overlay.box.y * H)}:eof_action=pass:enable='between(t,${at},${s6(overlay.atMs + overlay.durationMs)})'[${next}]`)
+    base = next
+  })
+  // Captions draw last, above every overlay.
+  if (captionPlaylistFile) {
+    const input = inputs.push(['-f', 'concat', '-safe', '0', '-i', captionPlaylistFile]) - 1
+    lines.push(`[${input}:v]scale=${even(edit.captions.box.w * W)}:-2,format=yuva420p,setpts=PTS-STARTPTS[cap]`)
+    lines.push(`[${base}][cap]overlay=x=${Math.round(edit.captions.box.x * W)}:y=${Math.round(edit.captions.box.y * H)}:eof_action=pass[v]`)
+    base = 'v'
+  }
+  if (base === 'base') lines.push('[base]null[v]')
+  return { inputs, filter: lines.join(';\n'), durationMs }
 }
 
 export function exportDir(slug: string, fallbackRoot: string): string {
@@ -102,8 +188,22 @@ export function exportDir(slug: string, fallbackRoot: string): string {
 
 export type Media = ReturnType<typeof createMedia>
 
+// The cues for an edit from the cached transcripts; the browser renders one caption image per cue, in this order.
+export function editCues(media: Media, sources: readonly Source[], edit: Edit): Cue[] {
+  if (!edit.captions.on) return []
+  const words = new Map(sources.flatMap((s) => { const w = media.cachedWords(s.filePath); return w ? [[s.id, w] as const] : [] }))
+  return captionCues(edit, words)
+}
+
 export function createMedia(root: string) {
   const running = new Map<string, Promise<unknown>>()
+  // One whisper at a time: warming every recording at startup must not start a dozen transcriptions at once.
+  let whisperQueue: Promise<unknown> = Promise.resolve()
+  const oneAtATime = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = whisperQueue.then(work)
+    whisperQueue = next.catch(() => {})
+    return next
+  }
   const failures = new Map<string, string>()
 
   function dirFor(file: string): string {
@@ -132,24 +232,27 @@ export function createMedia(root: string) {
   }
 
   async function probe(file: string): Promise<Probe> {
-    const path = join(dirFor(file), 'probe.json')
+    const path = join(dirFor(file), PROBE_CACHE)
     if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8')) as Probe
-    const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,avg_frame_rate', '-of', 'json', file])
-    const info = JSON.parse(stdout) as { format: { duration: string }; streams: { codec_type: string; avg_frame_rate: string }[] }
+    const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,avg_frame_rate,width,height:stream_side_data=rotation', '-of', 'json', file])
+    const info = JSON.parse(stdout) as { format: { duration?: string }; streams: { codec_type: string; avg_frame_rate: string; width?: number; height?: number; side_data_list?: { rotation?: number }[] }[] }
     const video = info.streams.find((s) => s.codec_type === 'video')
-    if (!video) throw new ReviewError('draft has no video stream', 422)
+    if (!video) throw new ReviewError(`${file} has no video or image stream`, 422)
     const [num, den] = video.avg_frame_rate.split('/').map(Number)
+    const turned = Math.abs(video.side_data_list?.find((d) => d.rotation !== undefined)?.rotation ?? 0) % 180 === 90
+    const duration = Number(info.format.duration)
     const result: Probe = {
-      durationMs: Math.round(Number(info.format.duration) * 1000),
+      durationMs: Number.isFinite(duration) ? Math.round(duration * 1000) : 0,
       fpsNum: num && den ? num : 30, fpsDen: num && den ? den : 1,
       hasAudio: info.streams.some((s) => s.codec_type === 'audio'),
+      width: (turned ? video.height : video.width) ?? 1080, height: (turned ? video.width : video.height) ?? 1920,
     }
     writeFileSync(path, JSON.stringify(result))
     return result
   }
 
   function transcribe(file: string): Job<Word[]> {
-    return cached(file, 'words.json', async (dir) => {
+    return cached(file, 'words.json', (dir) => oneAtATime(async () => {
       const model = whisperModel()
       if (!model) throw new Error('No whisper model found. Put a ggml-*.bin in ~/.yatb-review/models or set YATB_WHISPER_MODEL.')
       const wav = join(dir, 'a16k.wav')
@@ -157,7 +260,7 @@ export function createMedia(root: string) {
       await run('whisper-cli', ['-m', model, '-f', wav, '-ml', '1', '-sow', '-oj', '-of', join(dir, 'whisper'), '-np', '--prompt', WHISPER_PROMPT], { maxBuffer: 64 * 1024 * 1024 })
       unlinkSync(wav)
       return wordsFromWhisper(JSON.parse(readFileSync(join(dir, 'whisper.json'), 'utf8')))
-    })
+    }))
   }
 
   function peaks(file: string): Job<Peaks> {
@@ -169,21 +272,30 @@ export function createMedia(root: string) {
 
   return {
     probe,
-    async analysis(file: string): Promise<Analysis> {
-      return { probe: await probe(file), words: transcribe(file), peaks: peaks(file) }
+    transcribe,
+    peaks,
+    // Transcribes and measures a recording now, so its editor opens ready. Files without audio only need the probe.
+    async prepare(file: string): Promise<{ words: Job<Word[]> | null; peaks: Job<Peaks> | null }> {
+      const info = await probe(file)
+      if (!info.hasAudio) return { words: null, peaks: null }
+      for (;;) {
+        const result = { words: transcribe(file), peaks: peaks(file) }
+        if (result.words.status !== 'pending' && result.peaks.status !== 'pending') return result
+        await new Promise((done) => setTimeout(done, 500))
+      }
     },
     cachedWords: (file: string) => readCache<Word[]>(file, 'words.json'),
-    cachedProbe: (file: string) => readCache<Probe>(file, 'probe.json'),
+    cachedProbe: (file: string) => readCache<Probe>(file, PROBE_CACHE),
     // Writes to a temporary name and hard-links into place, so an existing render is never overwritten.
-    async render(input: { file: string; clips: readonly Clip[]; outDir: string; name: string; onProgress: (fraction: number) => void }): Promise<string> {
-      const info = await probe(input.file)
+    async render(input: { plan: ExportPlan; outDir: string; name: string; onProgress: (fraction: number) => void }): Promise<string> {
       mkdirSync(input.outDir, { recursive: true })
+      mkdirSync(join(root, 'cache'), { recursive: true })
       const partial = join(input.outDir, `.partial-${randomUUID()}.mp4`)
-      const script = join(dirFor(input.file), `export-${randomUUID()}.filter`)
-      writeFileSync(script, exportFilter(input.clips, info))
-      const totalUs = input.clips.reduce((sum, c) => sum + c.endMs - c.startMs, 0) * 1000
-      const args = ['-v', 'error', '-y', '-i', input.file, '-/filter_complex', script, '-map', '[v]', ...(info.hasAudio ? ['-map', '[a]', '-c:a', 'aac', '-b:a', '192k'] : []),
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', partial]
+      const script = join(root, 'cache', `export-${randomUUID()}.filter`)
+      writeFileSync(script, input.plan.filter)
+      const totalUs = input.plan.durationMs * 1000
+      const args = ['-v', 'error', '-y', ...input.plan.inputs.flat(), '-/filter_complex', script, '-map', '[v]', '-map', '[a]', '-c:a', 'aac', '-b:a', '192k',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-t', s6(input.plan.durationMs), '-progress', 'pipe:1', '-nostats', partial]
       try {
         await new Promise<void>((done, fail) => {
           const child = spawn('ffmpeg', args)

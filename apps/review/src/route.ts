@@ -11,6 +11,6 @@ export function setVersionInHash(slug: string, version: number): void {
   location.hash = `#/p/${encodeURIComponent(slug)}?v=${version}`
 }
 
-export function editHref(slug: string, version: number): string {
-  return `#/p/${encodeURIComponent(slug)}/edit?v=${version}`
+export function editHref(slug: string, version?: number): string {
+  return `#/p/${encodeURIComponent(slug)}/edit${version === undefined ? '' : `?v=${version}`}`
 }

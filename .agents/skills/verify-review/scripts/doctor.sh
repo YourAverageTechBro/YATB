@@ -7,7 +7,7 @@ check() { if eval "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"
 
 check "app shell at $URL" "curl -sf '$URL/' | grep -q '<div id=\"root\"'"
 check "GET /api/projects returns a JSON array" "curl -sf '$URL/api/projects' | python3 -c 'import json,sys; assert isinstance(json.load(sys.stdin), list)'"
-check "unknown draft editor route is a 404" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '$URL/api/drafts/missing/editor')\" = 404 ]"
+check "unknown project editor route is a 404" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '$URL/api/projects/missing-project/editor')\" = 404 ]"
 check "ffmpeg and ffprobe on PATH" "command -v ffmpeg && command -v ffprobe"
 check "whisper-cli on PATH" "command -v whisper-cli"
 check "a whisper model is resolvable" "[ -n \"\${YATB_WHISPER_MODEL:-}\" ] || ls ~/.yatb-review/models/ggml-*.bin ~/Videos/edits/*/models/ggml-*.bin 2>/dev/null | grep -q ."

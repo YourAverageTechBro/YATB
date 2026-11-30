@@ -93,7 +93,8 @@ export function ReviewPage({ slug, version }: { slug: string; version?: number }
           <SelectTrigger aria-label="Draft version" size="sm"><SelectValue /></SelectTrigger>
           <SelectContent>{[...data.drafts].reverse().map((d) => <SelectItem key={d.id} value={String(d.version)}>v{d.version}{openByDraft.get(d.id) ? ` · ${openByDraft.get(d.id)} open` : ''}</SelectItem>)}</SelectContent>
         </Select>
-        {draft && <Button variant="outline" size="sm" asChild><a href={editHref(slug, draft.version)}><Scissors /> Edit v{draft.version}</a></Button>}
+        {draft ? <Button variant="outline" size="sm" asChild><a href={editHref(slug, draft.version)}><Scissors /> Edit v{draft.version}</a></Button>
+          : data.sources.length > 0 && <Button variant="outline" size="sm" asChild><a href={editHref(slug)}><Scissors /> Open editor</a></Button>}
         <Button variant="outline" size="sm" onClick={() => void copyPrompt()}>{copied === 'copied' ? <Check /> : <Copy />} Copy prompt for Claude</Button>
         <span role="status" className="review-muted">{copied === 'copied' ? 'Copied' : copied === 'failed' ? 'Copy failed' : ''}</span>
       </div>
@@ -101,7 +102,7 @@ export function ReviewPage({ slug, version }: { slug: string; version?: number }
     {latest && viewing !== undefined && latest.version > viewing && <Alert className="review-notice" role="status">
       <AlertDescription>v{latest.version} is ready <Button size="sm" onClick={() => setVersionInHash(slug, latest.version)}>Switch to v{latest.version}</Button></AlertDescription>
     </Alert>}
-    {!draft ? <p className="review-muted">{data.drafts.length === 0 ? 'No drafts yet.' : `Version ${viewing} does not exist.`}</p> : <div className="review-pane">
+    {!draft ? <p className="review-muted">{data.drafts.length === 0 ? `No drafts yet.${data.sources.length > 0 ? ' Open the editor to cut the recordings and export v1.' : ''}` : `Version ${viewing} does not exist.`}</p> : <div className="review-pane">
       <div className="review-player">
         <ReviewPlayer key={draft.id} ref={player} src={`/media/${draft.id}`} label={`${data.project.title} v${draft.version}`} markers={markers} onPlayheadChange={onPlayhead} />
       </div>

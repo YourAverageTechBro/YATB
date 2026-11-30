@@ -1,6 +1,6 @@
 ---
 name: verify-review
-description: Drive the local YATB Review app (apps/review) in real Google Chrome against a throwaway database to prove draft review, timestamped comments, the Descript-style transcript/timeline editor, EDL export, and the review CLI (post, feedback, reply, list, edl). Use after changes to apps/review routes, the editor, EDL math, whisper or waveform analysis, ffmpeg export, the SQLite store, or the CLI.
+description: Drive the local YATB Review app (apps/review) in real Google Chrome against a throwaway database to prove draft review, timestamped comments, the Descript-style script editor over a project's original recordings (sections, overlays), export, and the review CLI (post, source, feedback, reply, list, edl). Use after changes to apps/review routes, the editor, edit or EDL math, whisper or waveform analysis, ffmpeg export, the SQLite store, or the CLI.
 ---
 
 # Verify YATB Review
@@ -39,42 +39,42 @@ It passes only when the app shell and `/api/projects` respond, an unknown draft'
 
 ## Drive
 
-The scripted editor journey posts a fixture through the real CLI, then drives the review page and the editor with real mouse and keyboard input:
+The scripted editor journey adds recordings through the real CLI, then drives the editor and the review page with real mouse and keyboard input:
 
 ```sh
 YATB_REVIEW_DB="$V/review.db" YATB_REVIEW_EXPORT_DIR="$V/exports" \
-REVIEW_FIXTURE=/absolute/path/to/talking-head.mp4 \
+REVIEW_FIXTURE=/absolute/path/to/talking-head.mp4 REVIEW_FIXTURE_2=/absolute/path/to/cta.mp4 \
 REVIEW_EVIDENCE=.pr-artifacts/<branch>/verify-review \
 node .agents/skills/verify-review/scripts/drive-editor.mjs
 ```
 
-Use a fixture with real speech of at least a minute, such as `~/Desktop/cloudflare_clairic.MP4`. It is read-only, because exports always go to new files. Each assertion prints `ok …`, and a run ends in `PASS <slug>` with exit code 0. On failure the script prints `FAIL …`, saves `failure.png`, keeps the recording, and exits 1. Set `HEADED=1` to watch it.
+Use a fixture with real speech of at least a minute, such as `~/Desktop/new_app_glendy_ep_1.MP4`, and a short second recording as `REVIEW_FIXTURE_2`, such as `~/Desktop/new_app_glendy_ep_1_cta.MP4`. Both are read-only, because exports always go to new files. Each assertion prints `ok …`, and a run ends in `PASS <slug>` with exit code 0. On failure the script prints `FAIL …`, saves `failure.png`, keeps the recording, and exits 1. Set `HEADED=1` to watch it.
 
 Stable handles for manual drives (T3 or Codex browser) and for extending the script:
 
-- **Review page.** `Draft version`, `Edit vN` (link), `Copy prompt for Claude`, `Review comment`, `Add comment`, `Set in`, `Set out`, `Filter comments`, `Play video`, and `Seek video`.
-- **Editor header.** `Review` (back link), the `status` role (`No edits yet`, `Saving…`, `Saved rN`, `Save failed`), `Undo`, `Redo`, `Collapse cuts` or `Show cuts`, `Export as vN`, `Export progress`, and `Open vN`.
-- **Transcript.** Tokens are `.ed-transcript [data-i="<index>"]`. Cut tokens carry `data-cut`, pause tokens `data-gap`, the playing word `data-current`, and the selection `data-selected`.
-- **Transcript gestures.** Drag to select, double-click to select one word, Shift-click to extend, ⌫ or Delete to cut, R to restore, Esc to clear. ⌘Z and ⇧⌘Z undo and redo, and Space plays.
-- **Selection bar buttons.** `Cut` and `Restore`. Restore stays disabled unless the selection contains cut words.
+- **Review page.** `Draft version`, `Edit vN` (link), `Open editor` (link, for a project with recordings and no drafts), `Copy prompt for Claude`, `Review comment`, `Add comment`, `Set in`, `Set out`, `Filter comments`, `Play video`, and `Seek video`.
+- **Editor header.** `Review` (back link), the `status` role (`No edits yet`, `Saving…`, `Saved rN`, `Save failed`), `Undo`, `Redo`, `Captions` (toggle, `aria-pressed`), `Add` (menu: a recording under "Add to the script"; `Text` or a source under "Overlay at the playhead"; `Import media from a file path…` with `Absolute path`, `Name (optional)`, and `Import`), `Collapse cuts` or `Show cuts`, `Export as vN`, `Export progress`, and `Open vN`.
+- **Transcript.** Each recording is a region `Script section N: <label>` with `Move <label> up`, `Move <label> down`, and `Remove <label> from the script`. Tokens are `.ed-transcript [data-s="<section>"][data-i="<index>"]`. Cut tokens carry `data-cut`, pause tokens `data-gap`, the playing word `data-current`, and the selection `data-selected`.
+- **Transcript gestures.** Drag to select, double-click to select one word, Shift-click to extend, ⌫ or Delete to cut, R to restore, ⏎ to fix the words' text in the `Corrected text` box (Enter applies, Esc cancels), Esc to clear. Corrected tokens carry `data-edited`. ⌘Z and ⇧⌘Z undo and redo, and Space plays.
+- **Selection bar buttons.** `Cut`, `Restore`, and `Edit text`. Restore stays disabled unless the selection contains cut words.
 - **Timeline tools.** The `Timeline tool` group holds `Select` (key A) and `Blade` (key X), with `aria-pressed` on the active one, plus `Delete clip` while a clip is selected. In Blade mode, clicking the track splits the clip under the pointer. In Select mode, clicking a clip selects it (`.ed-clip[data-selected]`) and ⌫ deletes it.
-- **Timeline.** `Zoom in`, `Zoom out`, and `Fit timeline`. Clip edges are sliders named `Start of clip N` and `End of clip N`, whose `aria-valuenow` is the source millisecond. Comment markers are buttons named `Comment at m:ss.s: <body>`.
-- **Preview.** `.ed-video video` and the `Play` / `Pause` button.
+- **Timeline.** `Zoom in`, `Zoom out`, and `Fit timeline`. Clips are `.ed-clip[data-section][data-clip]`, numbered across sections. Clip edges are sliders named `Start of clip N` and `End of clip N`, whose `aria-valuenow` is the source millisecond. Overlays are `Overlay <text or label>` bars, with `Start of overlay …` and `End of overlay …` sliders. Comment markers are buttons named `Comment at m:ss.s: <body>`.
+- **Preview.** The playing recording is `.ed-stage > video[data-active]`. Overlays are `.ed-overlay[data-overlay="<id>"]`, and the selected one has a `Resize overlay` corner. The inspector under the video has `Overlay text` and `Delete overlay`. The live caption is the image named `Caption` (its `alt` is the cue text) inside `.ed-overlay[data-overlay="captions"]`; selecting it shows `Hide captions`. The `Play` / `Pause` button sits below.
 
 Read state back through the same server the browser uses:
 
-- `GET /api/drafts/<id>/editor` returns probe, words, peaks, and the latest EDL.
+- `GET /api/projects/<slug>/editor[?v=N]` returns `sources` (probe, words, peaks), `base` (the edit draft N was rendered from, else the newest saved edit), and comment `markers` pinned to source moments.
 - `GET /api/projects/<slug>` returns drafts and comments.
-- `npm run review -- edl <slug> [--version N]` prints the EDL JSON agents consume. Run it with the same `YATB_REVIEW_DB`.
+- `npm run review -- edl <slug> [--version N]` prints the edit JSON agents consume. Run it with the same `YATB_REVIEW_DB`.
 
 ## Evidence
 
-Write everything under `.pr-artifacts/<branch>/` and keep that path out of git (`.git/info/exclude`). The drive writes numbered screenshots, `editor-drive.mp4` / `.gif` / `.webm`, and `edl.json`.
+Write everything under `.pr-artifacts/<branch>/` and keep that path out of git (`.git/info/exclude`). The drive writes numbered screenshots, `editor-drive.mp4` / `.gif` / `.webm`, and `edl.json`. Recordings are private: keep evidence local and describe it in PR text instead of uploading it.
 
 Proof standards:
 
 - **Drive the real user path.** Use mouse drags, keys, and buttons, not React setters or test-only routes.
-- **Pair every action with a read-back.** Check the saved EDL revision, the struck-through tokens, the posted draft row, and `ffprobe` durations of the exported file.
+- **Pair every action with a read-back.** Check the saved edit revision, the struck-through tokens, the posted draft row, `ffprobe` durations of the exported file, and its pixels where overlays should be.
 - **Open the evidence before claiming anything.** A screenshot of the wrong page or a blank player is a failed proof.
 
 ## Cleanup

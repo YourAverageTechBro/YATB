@@ -1,5 +1,9 @@
-import type { Analysis, Clip, EdlRevision, ExportJob, Span } from '../shared/edl.ts'
+import type { Edit, EditRevision } from '../shared/edit.ts'
+import type { ExportJob } from '../shared/edl.ts'
 import type { Comment, CommentStatus, ProjectDetail, ProjectSummary, ReviewAnchor } from '../shared/domain.ts'
+import type { EditorPayload, SourceInfo } from '../server/http.ts'
+
+export type { EditorMarker, EditorPayload, SourceInfo } from '../server/http.ts'
 
 async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const response = await fetch(path, {
@@ -13,15 +17,19 @@ async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T>
   return payload
 }
 
+const project = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`
+
 export const api = {
   projects: () => call<ProjectSummary[]>('/api/projects'),
-  project: (slug: string) => call<ProjectDetail>(`/api/projects/${encodeURIComponent(slug)}`),
+  project: (slug: string) => call<ProjectDetail>(project(slug)),
   addComment: (draftId: string, input: { parentId?: string; anchor: ReviewAnchor; body: string }) => call<Comment>(`/api/drafts/${draftId}/comments`, 'POST', input),
   editComment: (id: string, body: string) => call<Comment>(`/api/comments/${id}`, 'PATCH', { body }),
   setStatus: (id: string, status: CommentStatus) => call<Comment>(`/api/comments/${id}/status`, 'POST', { status }),
-  editor: (draftId: string) => call<Analysis & { edl: EdlRevision; cuts: Span[] }>(`/api/drafts/${draftId}/editor`),
-  saveEdl: (draftId: string, clips: readonly Clip[]) => call<EdlRevision>(`/api/drafts/${draftId}/edl`, 'POST', { clips }),
-  startExport: (draftId: string, revision: number) => call<{ jobId: string }>(`/api/drafts/${draftId}/export`, 'POST', { revision }),
+  editor: (slug: string, version?: number) => call<EditorPayload>(`${project(slug)}/editor${version === undefined ? '' : `?v=${version}`}`),
+  saveEdit: (slug: string, edit: Edit) => call<EditRevision>(`${project(slug)}/edits`, 'POST', { edit }),
+  addSource: (slug: string, file: string, label?: string) => call<SourceInfo>(`${project(slug)}/sources`, 'POST', { file, label }),
+  startExport: (slug: string, revision: number, text: Record<string, string>, captions: { cues: string[]; blank: string }) =>
+    call<{ jobId: string }>(`${project(slug)}/export`, 'POST', { revision, text, captions }),
   exportJob: (jobId: string) => call<ExportJob>(`/api/exports/${jobId}`),
   deleteComment: (id: string) => call<void>(`/api/comments/${id}`, 'DELETE'),
 }
