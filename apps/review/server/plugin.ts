@@ -1,6 +1,6 @@
 import { dirname } from 'node:path'
 import type { Plugin } from 'vite'
-import { createMiddleware } from './http.ts'
+import { createMiddleware, warmUp } from './http.ts'
 import { createMedia } from './media.ts'
 import { defaultDbPath, openStore } from './store.ts'
 
@@ -10,7 +10,9 @@ export function reviewApi(): Plugin {
     configureServer(server) {
       const root = dirname(defaultDbPath())
       const store = openStore()
-      server.middlewares.use(createMiddleware(store, createMedia(root), root))
+      const media = createMedia(root)
+      server.middlewares.use(createMiddleware(store, media, root))
+      warmUp(store, media)
       server.httpServer?.on('close', () => store.close())
     },
   }

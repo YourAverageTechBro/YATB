@@ -26,6 +26,7 @@ The user-facing surfaces of `apps/review` are draft review with timestamped comm
 
 - [Review loop](./review-loop.md)
 - [Script sources and overlays](./script-sources.md)
+- [Captions](./captions.md)
 - [Transcript editing](./transcript-editing.md)
 - [Timeline trims](./timeline-trims.md)
 - [Live preview](./live-preview.md)

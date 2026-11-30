@@ -28,7 +28,8 @@ export const api = {
   editor: (slug: string, version?: number) => call<EditorPayload>(`${project(slug)}/editor${version === undefined ? '' : `?v=${version}`}`),
   saveEdit: (slug: string, edit: Edit) => call<EditRevision>(`${project(slug)}/edits`, 'POST', { edit }),
   addSource: (slug: string, file: string, label?: string) => call<SourceInfo>(`${project(slug)}/sources`, 'POST', { file, label }),
-  startExport: (slug: string, revision: number, text: Record<string, string>) => call<{ jobId: string }>(`${project(slug)}/export`, 'POST', { revision, text }),
+  startExport: (slug: string, revision: number, text: Record<string, string>, captions: { cues: string[]; blank: string }) =>
+    call<{ jobId: string }>(`${project(slug)}/export`, 'POST', { revision, text, captions }),
   exportJob: (jobId: string) => call<ExportJob>(`/api/exports/${jobId}`),
   deleteComment: (id: string) => call<void>(`/api/comments/${id}`, 'DELETE'),
 }

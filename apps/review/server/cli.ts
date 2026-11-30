@@ -1,8 +1,8 @@
 import { parseArgs } from 'node:util'
 import { ReviewError, parseStatus, parseSlug } from '../shared/domain.ts'
 import { collectFeedback, feedbackJson, renderFeedback } from './feedback.ts'
-import { placedClips, sectionStarts, totalMs, type Edit } from '../shared/edit.ts'
-import { cutsOf, textIn } from '../shared/edl.ts'
+import { captionCues, placedClips, sectionStarts, totalMs, withDefaults, wordText, type Edit } from '../shared/edit.ts'
+import { cutsOf, isKept, textIn, type Word } from '../shared/edl.ts'
 import { resolve } from 'node:path'
 import { assertMedia, type Media } from './media.ts'
 import type { Store } from './store.ts'
@@ -95,7 +95,7 @@ function edlJson(store: Store, media: Media, slug: string, version: string | und
   const saved = draft ? store.getEdit(slug, draft.editRevision!) : store.getEdit(slug)
   const first = sources.find((s) => s.kind === 'video')
   const firstMs = first && media.cachedProbe(first.filePath)?.durationMs
-  const edit: Edit = saved?.edit ?? { sections: first && firstMs ? [{ sourceId: first.id, clips: [{ startMs: 0, endMs: firstMs }] }] : [], overlays: [] }
+  const edit: Edit = saved?.edit ?? withDefaults({ sections: first && firstMs ? [{ sourceId: first.id, clips: [{ startMs: 0, endMs: firstMs }] }] : [], overlays: [] })
   const byId = new Map(sources.map((s) => [s.id, s]))
   const starts = sectionStarts(edit)
   const placed = placedClips(edit)
@@ -107,7 +107,7 @@ function edlJson(store: Store, media: Media, slug: string, version: string | und
       sourceId: source.id, label: source.label, sourceFile: source.filePath, sourceDurationMs: durationMs ?? null, editedStartMs: starts[i],
       clips: placed.filter((c) => c.section === i).map((c) => ({ sourceStartMs: c.startMs, sourceEndMs: c.endMs, editedStartMs: c.atMs })),
       cuts: durationMs === undefined ? null : cutsOf(section.clips, durationMs).map((c) => ({ ...c, ...(words && { text: textIn(words, c) }) })),
-      keptText: words ? section.clips.map((c) => textIn(words, c)).filter(Boolean).join(' ') : null,
+      keptText: words ? words.flatMap((w, index) => (isKept(section.clips, w) ? [wordText(edit, source.id, index, w.text)] : [])).filter(Boolean).join(' ') : null,
     }
   })
   return {
@@ -115,5 +115,7 @@ function edlJson(store: Store, media: Media, slug: string, version: string | und
     renderedAs: drafts.filter((d) => saved && d.editRevision === saved.revision).map((d) => d.version),
     editedDurationMs: totalMs(edit), sections,
     overlays: edit.overlays.map((o) => ({ ...o, ...(o.content.kind === 'media' && { label: byId.get(o.content.sourceId)?.label }) })),
+    captions: { ...edit.captions, cues: edit.captions.on ? captionCues(edit, new Map(sources.flatMap((s) => { const w = media.cachedWords(s.filePath); return w ? [[s.id, w] as [string, Word[]]] : [] }))) : [] },
+    corrections: edit.corrections,
   }
 }

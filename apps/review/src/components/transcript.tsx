@@ -6,7 +6,8 @@ import type { Token } from '../../shared/edl.ts'
 
 // Indices are per section: a selection never spans two recordings.
 export type Selection = Readonly<{ section: number; anchor: number; focus: number }>
-export type TranscriptSection = Readonly<{ label: string; keptMs: number; durationMs: number; tokens: readonly Token[] | null; status: string; kept: readonly boolean[] }>
+// `texts` is what each token reads as after Thomas's corrections; `edited` marks the corrected ones.
+export type TranscriptSection = Readonly<{ label: string; keptMs: number; durationMs: number; tokens: readonly Token[] | null; status: string; kept: readonly boolean[]; texts: readonly string[]; edited: readonly boolean[] }>
 type Props = Readonly<{
   sections: readonly TranscriptSection[]
   current: Readonly<{ section: number; index: number }>
@@ -66,7 +67,10 @@ export const Transcript = memo(function Transcript({ sections, current, follow, 
   function down(event: React.PointerEvent) {
     const at = tokenAt(event.target)
     if (!at || event.button !== 0) return
+    // Preventing the default keeps text selection off but also keeps focus where it was, often a header button that would
+    // then swallow Enter or Space. Words take the keyboard instead.
     event.preventDefault()
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     if (event.shiftKey) {
       const anchor = selection?.section === at.section ? selection.anchor : current.section === at.section ? Math.max(0, current.index) : at.index
       onSelect({ section: at.section, anchor, focus: at.index })
@@ -87,13 +91,14 @@ export const Transcript = memo(function Transcript({ sections, current, follow, 
   }
 
   function renderSection(s: number) {
-    const { tokens, kept } = sections[s]!
+    const { tokens, kept, texts, edited } = sections[s]!
     if (!tokens) return null
     const [lo, hi] = selection?.section === s ? [Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus)] : [-1, -2]
     const render = (i: number) => {
       const token = tokens[i]!
       return <span key={i} data-s={s} data-i={i} className="ed-token" data-gap={token.gap || undefined} data-cut={!kept[i] || undefined}
-        data-current={(current.section === s && i === current.index) || undefined} data-selected={(i >= lo && i <= hi) || undefined}>{token.gap ? `⏸ ${token.text}` : token.text}</span>
+        data-current={(current.section === s && i === current.index) || undefined} data-selected={(i >= lo && i <= hi) || undefined}
+        data-edited={edited[i] || undefined} data-blank={(!token.gap && !texts[i]) || undefined} title={edited[i] ? `Heard: ${token.text}` : undefined}>{token.gap ? `⏸ ${token.text}` : texts[i] || token.text}</span>
     }
     return blocks[s]!.map((indices) => {
       if (showCuts) return <p key={indices[0]}>{indices.map((i) => [render(i), ' '])}</p>
@@ -106,7 +111,7 @@ export const Transcript = memo(function Transcript({ sections, current, follow, 
         const run = indices.slice(k, end + 1)
         const count = run.filter((j) => !tokens[j]!.gap).length
         out.push(<Button type="button" variant="ghost" size="xs" key={`cut-${i}`} className="ed-cut-pill" data-selected={(i >= lo && i <= hi) || undefined}
-          title={run.map((j) => tokens[j]!.text).join(' ')}
+          title={run.map((j) => texts[j]).join(' ')}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={() => onSelect({ section: s, anchor: run[0]!, focus: run.at(-1)! })}>{count > 0 ? `${count} cut word${count === 1 ? '' : 's'}` : 'cut pause'}</Button>, ' ')
         k = end

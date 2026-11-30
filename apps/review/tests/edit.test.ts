@@ -1,16 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
-  editedAt, insertSection, locate, moveSection, nextPlayable, parseEdit, placedClips, positionAt, totalMs, withClips, type Edit,
+  captionCues, correct, editedAt, insertSection, withDefaults, locate, moveSection, nextPlayable, parseEdit, placedClips, positionAt, totalMs, withClips, type Edit,
 } from '../shared/edit.ts'
 
 // A 10s main recording cut to two clips, then a 4s call to action kept whole.
-const edit: Edit = {
+const edit: Edit = withDefaults({
   sections: [
     { sourceId: 'main', clips: [{ startMs: 1000, endMs: 3000 }, { startMs: 5000, endMs: 6000 }] },
     { sourceId: 'cta', clips: [{ startMs: 0, endMs: 4000 }] },
   ],
   overlays: [],
-}
+})
 const limits = new Map([
   ['main', { kind: 'video' as const, durationMs: 10_000 }],
   ['cta', { kind: 'video' as const, durationMs: 4000 }],
@@ -63,5 +63,42 @@ describe('parsing an edit from the browser', () => {
     expect(() => parseEdit({ sections: [{ sourceId: 'main', clips: [{ startMs: 5, endMs: 1 }] }], overlays: [] }, limits)).toThrow(/startMs < endMs/)
     expect(() => parseEdit({ sections: [{ sourceId: 'main', clips }], overlays: [{ ...overlay, content: { kind: 'text', text: ' ' } }] }, limits)).toThrow(/text/)
     expect(() => parseEdit({ sections: [{ sourceId: 'main', clips }], overlays: [{ ...overlay, content: { kind: 'media', sourceId: 'nope', offsetMs: 0 } }] }, limits)).toThrow(/project sources/)
+  })
+})
+
+describe('captions from the script', () => {
+  const words = [
+    { text: 'So', startMs: 1000, endMs: 1200 }, { text: 'um', startMs: 1300, endMs: 1500 }, { text: 'this', startMs: 1600, endMs: 1800 },
+    { text: 'is', startMs: 1900, endMs: 2000 }, { text: 'Glendy.', startMs: 2100, endMs: 2600 }, { text: 'Gone', startMs: 3200, endMs: 3500 },
+    { text: 'Follow', startMs: 5200, endMs: 5600 },
+  ]
+  const transcript = new Map([['main', words], ['cta', [{ text: 'Subscribe', startMs: 100, endMs: 600 }]]])
+
+  it('captions only the kept words, in edited time, across sections, breaking at sentence ends', () => {
+    const cues = captionCues(edit, transcript)
+    expect(cues.map((c) => c.text)).toEqual(['So um this is', 'Glendy.', 'Follow', 'Subscribe'])
+    expect(cues[0]).toMatchObject({ atMs: 0 })
+    expect(cues[2]!.atMs).toBe(2200)
+    expect(cues[3]!.atMs).toBe(3100)
+    expect(cues.every((c, i) => c.endMs > c.atMs && c.endMs <= (cues[i + 1]?.atMs ?? Infinity))).toBe(true)
+  })
+
+  it('corrected words change the captions but not their timing; a blank correction hides a word', () => {
+    const fixed = correct(correct(edit, 'main', [4], 'Glendee.'), 'main', [1], '')
+    const cues = captionCues(fixed, transcript)
+    expect(cues.map((c) => c.text)).toEqual(['So this is Glendee.', 'Follow', 'Subscribe'])
+    expect(cues.map((c) => c.atMs)).toEqual(captionCues(edit, transcript).filter((c) => c.text !== 'Glendy.').map((c) => c.atMs))
+    expect(correct(edit, 'main', [0, 1], 'Okay so').corrections.main).toEqual({ 0: 'Okay', 1: 'so' })
+    expect(correct(edit, 'main', [0, 1, 2], 'gonna').corrections.main).toEqual({ 0: 'gonna', 1: '', 2: '' })
+    expect(captionCues({ ...edit, captions: { ...edit.captions, on: false } }, transcript).length).toBeGreaterThan(0)
+  })
+
+  it('parses captions and corrections, and fills them in for edits saved before captions existed', () => {
+    const clips = [{ startMs: 0, endMs: 1000 }]
+    const parsed = parseEdit({ sections: [{ sourceId: 'main', clips }], overlays: [], captions: { on: false, box: { x: 0, y: 0.5, w: 1 } }, corrections: { main: { 4: ' Glendee. ' } } }, limits)
+    expect(parsed).toMatchObject({ captions: { on: false }, corrections: { main: { 4: 'Glendee.' } } })
+    expect(parseEdit({ sections: [{ sourceId: 'main', clips }], overlays: [] }, limits).captions.on).toBe(true)
+    expect(() => parseEdit({ sections: [{ sourceId: 'main', clips }], overlays: [], corrections: { other: { 1: 'x' } } }, limits)).toThrow(/project sources/)
+    expect(() => parseEdit({ sections: [{ sourceId: 'main', clips }], overlays: [], corrections: { main: { x: 'y' } } }, limits)).toThrow(/word index/)
   })
 })

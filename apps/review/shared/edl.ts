@@ -167,18 +167,19 @@ export function textIn(words: readonly Word[], span: Span): string {
 }
 
 // Transcript tokens: the words plus every pause long enough to be worth cutting, so dead air is selectable like text.
-export type Token = Word & Readonly<{ gap: boolean }>
+// `word` is the index into the transcript's words, or -1 for a pause.
+export type Token = Word & Readonly<{ gap: boolean; word: number }>
 export const MIN_GAP_MS = 700
 
 export function tokensOf(words: readonly Word[], durationMs: number): Token[] {
   const tokens: Token[] = []
   let at = 0
   const gap = (startMs: number, endMs: number) => {
-    if (endMs - startMs >= MIN_GAP_MS) tokens.push({ text: `${((endMs - startMs) / 1000).toFixed(1)}s`, startMs, endMs, gap: true })
+    if (endMs - startMs >= MIN_GAP_MS) tokens.push({ text: `${((endMs - startMs) / 1000).toFixed(1)}s`, startMs, endMs, gap: true, word: -1 })
   }
-  for (const word of words) {
+  for (const [index, word] of words.entries()) {
     gap(at, word.startMs)
-    tokens.push({ ...word, gap: false })
+    tokens.push({ ...word, gap: false, word: index })
     at = Math.max(at, word.endMs)
   }
   gap(at, durationMs)

@@ -1,8 +1,8 @@
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
-import { activeOverlays, editedAt, nextPlayable, type Box, type Edit, type Overlay, type Pos } from '../../shared/edit.ts'
+import { activeOverlays, editedAt, nextPlayable, type Box, type Cue, type Edit, type Overlay, type Pos } from '../../shared/edit.ts'
 import { clipIndexAt, playableSource } from '../../shared/edl.ts'
 import type { SourceInfo } from '../api.ts'
-import { textImage } from '../text-image.ts'
+import { captionImage, textImage } from '../text-image.ts'
 
 export type PreviewHandle = Readonly<{ seek: (pos: Pos) => void; toggle: () => void }>
 type Props = Readonly<{
@@ -10,6 +10,7 @@ type Props = Readonly<{
   edit: Edit
   sources: ReadonlyMap<string, SourceInfo>
   pos: Pos
+  cues: readonly Cue[]
   playing: boolean
   selectedOverlay: string | null
   onPos: (pos: Pos) => void
@@ -32,7 +33,9 @@ export function overlayImage(overlay: Overlay, frameWidth: number): string | nul
 }
 
 // Each recording in the script has its own <video>; playback hands off between them at section boundaries.
-export function Preview({ ref, edit, sources, pos, playing, selectedOverlay, onPos, onPlaying, onSelectOverlay, onOverlayBox }: Props) {
+export const CAPTIONS_ID = 'captions'
+
+export function Preview({ ref, edit, sources, pos, cues, playing, selectedOverlay, onPos, onPlaying, onSelectOverlay, onOverlayBox }: Props) {
   const box = useRef<HTMLDivElement>(null)
   const videos = useRef(new Map<string, HTMLVideoElement>())
   const overlayVideos = useRef(new Map<string, HTMLVideoElement>())
@@ -132,7 +135,7 @@ export function Preview({ ref, edit, sources, pos, playing, selectedOverlay, onP
     }
   })
 
-  function startBoxDrag(event: React.PointerEvent, overlay: Overlay, mode: BoxDrag['mode']) {
+  function startBoxDrag(event: React.PointerEvent, overlay: Pick<Overlay, 'id' | 'box'>, mode: BoxDrag['mode']) {
     if (event.button !== 0) return
     event.stopPropagation()
     event.currentTarget.setPointerCapture(event.pointerId)
@@ -158,6 +161,8 @@ export function Preview({ ref, edit, sources, pos, playing, selectedOverlay, onP
   }
 
   const visible = activeOverlays(edit, editedMs)
+  const cue = edit.captions.on ? cues.find((c) => editedMs >= c.atMs && editedMs < c.endMs) : undefined
+  const captionBox = boxDrag?.id === CAPTIONS_ID ? boxDrag.box : edit.captions.box
   return <div ref={box} className="ed-video">
     <div className="ed-stage" style={{ width: stage.width, height: stage.height }} onPointerDown={() => onSelectOverlay(null)}>
       {sectionIds.map((id) => <video key={id} ref={(el) => { if (el) videos.current.set(id, el); else videos.current.delete(id) }}
@@ -178,6 +183,12 @@ export function Preview({ ref, edit, sources, pos, playing, selectedOverlay, onP
           {selectedOverlay === overlay.id && <span className="ed-overlay-resize" aria-label="Resize overlay" onPointerDown={(event) => startBoxDrag(event, overlay, 'resize')} />}
         </div>
       })}
+      {edit.captions.on && <div className="ed-overlay ed-captions" data-on={cue !== undefined || undefined} data-selected={selectedOverlay === CAPTIONS_ID || undefined} data-overlay={CAPTIONS_ID}
+        style={{ left: captionBox.x * stage.width, top: captionBox.y * stage.height, width: captionBox.w * stage.width }}
+        onPointerDown={(event) => startBoxDrag(event, { id: CAPTIONS_ID, box: edit.captions.box }, 'move')} onPointerMove={moveBoxDrag} onPointerUp={endBoxDrag} onPointerCancel={() => setBoxDrag(null)}>
+        <img alt={cue?.text ?? ''} aria-label="Caption" src={captionImage(cue?.text ?? '', captionBox.w * frame.width).url} draggable={false} />
+        {selectedOverlay === CAPTIONS_ID && <span className="ed-overlay-resize" aria-label="Resize captions" onPointerDown={(event) => startBoxDrag(event, { id: CAPTIONS_ID, box: edit.captions.box }, 'resize')} />}
+      </div>}
     </div>
   </div>
 }

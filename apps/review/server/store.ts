@@ -7,7 +7,7 @@ import {
   ReviewError, anchorStartMs, canTransition, parseAnchor, parseBody, parseSlug,
   type Author, type Comment, type CommentStatus, type Draft, type Project, type ProjectDetail, type ProjectSummary, type ReviewAnchor,
 } from '../shared/domain.ts'
-import type { Edit, EditRevision, Source, SourceKind } from '../shared/edit.ts'
+import { withDefaults, type Edit, type EditRevision, type Source, type SourceKind } from '../shared/edit.ts'
 
 const SCHEMA = `
 create table if not exists project (
@@ -145,7 +145,7 @@ export function openStore(path: string = defaultDbPath()) {
     const row = revision === undefined
       ? one('select * from edit_revision where project_slug = ? order by revision desc limit 1', slug)
       : one('select * from edit_revision where project_slug = ? and revision = ?', slug, revision)
-    return row && { projectSlug: slug, revision: Number(row.revision), edit: JSON.parse(String(row.edit)) as Edit, createdAt: Number(row.created_at) }
+    return row && { projectSlug: slug, revision: Number(row.revision), edit: withDefaults(JSON.parse(String(row.edit)) as Edit), createdAt: Number(row.created_at) }
   }
 
   function ensureProject(slug: string, title?: string): void {
@@ -172,7 +172,7 @@ export function openStore(path: string = defaultDbPath()) {
       if (!existsSync(String(row.file_path))) continue
       const slug = String(row.project_slug)
       const source = insertSource(slug, String(row.file_path))
-      const edit: Edit = { sections: [{ sourceId: source.id, clips: JSON.parse(String(row.clips)) }], overlays: [] }
+      const edit = withDefaults({ sections: [{ sourceId: source.id, clips: JSON.parse(String(row.clips)) }], overlays: [] })
       db.prepare('insert into edit_revision (project_slug, revision, edit, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edit_revision where project_slug = ?')
         .run(slug, JSON.stringify(edit), Number(row.created_at), slug)
     }

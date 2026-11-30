@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { createReadStream, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createReadStream, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join } from 'node:path'
 import { ReviewError, parseSlug, parseStatus, type Draft } from '../shared/domain.ts'
-import { parseEdit, positionAt, totalMs, type Edit, type EditRevision, type Source } from '../shared/edit.ts'
+import { captionCues, parseEdit, positionAt, totalMs, withDefaults, type Cue, type Edit, type EditRevision, type Source } from '../shared/edit.ts'
 import { fullClip, type ExportJob, type Job, type Peaks, type Probe, type Word } from '../shared/edl.ts'
-import { assertMedia, exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
+import { assertMedia, captionPlaylist, exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
 import type { Store } from './store.ts'
 
 export type SourceInfo = Source & Readonly<{ probe: Probe; words: Job<Word[]> | null; peaks: Job<Peaks> | null }>
@@ -105,6 +105,7 @@ async function sourceLimits(media: Media, sources: readonly Source[]) {
 
 function withoutMissing(edit: Edit, readable: ReadonlySet<string>): Edit {
   return {
+    ...edit,
     sections: edit.sections.filter((s) => readable.has(s.sourceId)),
     overlays: edit.overlays.filter((o) => o.content.kind === 'text' || readable.has(o.content.sourceId)),
   }
@@ -141,7 +142,7 @@ async function editorPayload({ store, media }: Context, slug: string, version: n
   const first = sources.find((s) => s.kind === 'video')
   if (!first) throw new ReviewError('the project has no video source to edit', 422)
   const own = draft && sources.find((s) => s.filePath === draft.filePath)
-  const fresh: Edit = { sections: [{ sourceId: (own ?? first).id, clips: fullClip((own ?? first).probe.durationMs) }], overlays: [] }
+  const fresh = withDefaults({ sections: [{ sourceId: (own ?? first).id, clips: fullClip((own ?? first).probe.durationMs) }], overlays: [] })
   const saved = made ?? latest
   const kept = saved && withoutMissing(saved.edit, ids)
   const base = saved && kept && kept.sections.length > 0 ? { ...saved, edit: kept } : { projectSlug: project.project.slug, revision: 0, edit: fresh, createdAt: 0 }
@@ -159,7 +160,16 @@ function decodePng(dataUrl: unknown): Buffer {
   return Buffer.from(match[1]!, 'base64')
 }
 
-async function startExport({ store, media, root, jobs }: Context, slug: string, revision: number, text: Record<string, unknown>): Promise<string> {
+// The cues the server computes from the saved edit and cached transcripts; the browser renders one image per cue, in this order.
+function editCues(media: Media, sources: readonly Source[], edit: Edit): Cue[] {
+  if (!edit.captions.on) return []
+  const words = new Map(sources.flatMap((s) => { const w = media.cachedWords(s.filePath); return w ? [[s.id, w] as const] : [] }))
+  return captionCues(edit, words)
+}
+
+type CaptionImages = Readonly<{ cues: readonly unknown[]; blank: unknown }>
+
+async function startExport({ store, media, root, jobs }: Context, slug: string, revision: number, text: Record<string, unknown>, captions: CaptionImages | null): Promise<string> {
   const project = requireProject(store, slug)
   const saved = store.getEdit(project.project.slug, revision)
   if (!saved) throw new ReviewError(`edit revision ${revision} not found`, 404)
@@ -167,9 +177,17 @@ async function startExport({ store, media, root, jobs }: Context, slug: string, 
   const sources = new Map<string, RenderSource>(readable.map((s) => [s.id, { filePath: s.filePath, kind: s.kind, probe: s.probe }]))
   const dir = join(root, 'cache', `text-${randomUUID()}`)
   const textImages = new Map(saved.edit.overlays.filter((o) => o.content.kind === 'text' && text[o.id] !== undefined).map((o) => [o.id, join(dir, `${o.id}.png`)] as const))
-  const plan = exportPlan(saved.edit, sources, textImages)
+  const cues = editCues(media, readable, saved.edit)
+  if (cues.length > 0 && (!captions || captions.cues.length !== cues.length)) throw new ReviewError(`captions need ${cues.length} rendered images; export from the editor`, 422)
+  const playlist = cues.length > 0 ? join(dir, 'captions.ffconcat') : null
+  const plan = exportPlan(saved.edit, sources, textImages, playlist)
   mkdirSync(dir, { recursive: true })
   for (const [id, path] of textImages) writeFileSync(path, decodePng(text[id]))
+  if (playlist && captions) {
+    captions.cues.forEach((png, i) => writeFileSync(join(dir, `cue-${i}.png`), decodePng(png)))
+    writeFileSync(join(dir, 'blank.png'), decodePng(captions.blank))
+    writeFileSync(playlist, captionPlaylist(cues, plan.durationMs, (i) => `cue-${i}.png`, 'blank.png'))
+  }
   const id = randomUUID()
   jobs.set(id, { status: 'running', progress: 0 })
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
@@ -184,7 +202,7 @@ async function startExport({ store, media, root, jobs }: Context, slug: string, 
     const posted = store.postDraft({ slug: slugName, file, note, editRevision: saved.revision })
     jobs.set(id, { status: 'done', version: posted.draft.version, file })
   }).catch((error: unknown) => jobs.set(id, { status: 'failed', error: error instanceof Error ? error.message : String(error) }))
-    .finally(() => { for (const path of textImages.values()) try { unlinkSync(path) } catch { /* already gone */ } })
+    .finally(() => rmSync(dir, { recursive: true, force: true }))
   return id
 }
 
@@ -215,7 +233,8 @@ async function route(context: Context, req: IncomingMessage, res: ServerResponse
     const revision = body.revision
     if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) throw new ReviewError('revision must be a saved edit revision')
     const text = typeof body.text === 'object' && body.text !== null ? body.text as Record<string, unknown> : {}
-    return sendJson(res, 202, { jobId: await startExport(context, m[1]!, revision, text) })
+    const captions = typeof body.captions === 'object' && body.captions !== null && Array.isArray((body.captions as CaptionImages).cues) ? body.captions as CaptionImages : null
+    return sendJson(res, 202, { jobId: await startExport(context, m[1]!, revision, text, captions) })
   }
   if (method === 'GET' && (m = /^\/api\/exports\/([^/]+)$/.exec(path))) {
     const job = context.jobs.get(m[1]!)
@@ -236,6 +255,15 @@ async function route(context: Context, req: IncomingMessage, res: ServerResponse
     return void res.writeHead(204).end()
   }
   throw new ReviewError('not found', 404)
+}
+
+// Every recording a project can edit is transcribed in the background when the server starts, so its editor opens ready.
+export function warmUp(store: Store, media: Media): void {
+  for (const { slug } of store.listProjects()) {
+    const project = store.getProject(slug)
+    const files = project.sources.length > 0 ? project.sources.filter((s) => s.kind === 'video').map((s) => s.filePath) : project.drafts.slice(-1).map((d) => d.filePath)
+    for (const file of files) media.prepare(file).catch(() => { /* an unreadable file shows as missing in its editor */ })
+  }
 }
 
 export function createMiddleware(store: Store, media: Media, root: string) {

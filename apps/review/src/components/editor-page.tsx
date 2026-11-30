@@ -1,18 +1,20 @@
-import { ArrowLeft, Eye, EyeOff, Film, Pause, Play, Redo2, RotateCcw, Scissors, Trash2, Undo2 } from 'lucide-react'
+import { ArrowLeft, Captions, Eye, EyeOff, Film, Pause, Pencil, Play, Redo2, RotateCcw, Scissors, Trash2, Undo2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@yatb/ui/button'
 import { Progress } from '@yatb/ui/progress'
+import { Input } from '@yatb/ui/input'
 import { Textarea } from '@yatb/ui/textarea'
 import { formatTimestamp } from '../../shared/domain.ts'
 import {
-  editedAt, insertSection, locate, moveSection, positionAt, removeOverlay, removeSection, totalMs, upsertOverlay, withClips,
+  captionCues, correct, editedAt, insertSection, locate, moveSection, positionAt, removeOverlay, removeSection, totalMs, upsertOverlay, withClips, wordText,
   type Box, type Edit, type Overlay, type Pos,
 } from '../../shared/edit.ts'
-import { clipIndexAt, cut, editedDurationMs, fullClip, isKept, removeClip, restore, split, tokensOf, trim, wordIndexAt, wordSpan, type Edge, type Peaks } from '../../shared/edl.ts'
+import { clipIndexAt, cut, editedDurationMs, fullClip, isKept, removeClip, restore, split, tokensOf, trim, wordIndexAt, wordSpan, type Edge, type Peaks, type Word } from '../../shared/edl.ts'
 import { api, type EditorPayload, type SourceInfo } from '../api.ts'
 import { setVersionInHash } from '../route.ts'
+import { captionImage } from '../text-image.ts'
 import { AddMenu } from './add-menu.tsx'
-import { Preview, outputFrame, overlayImage, type PreviewHandle } from './preview.tsx'
+import { CAPTIONS_ID, Preview, outputFrame, overlayImage, type PreviewHandle } from './preview.tsx'
 import { Timeline, type ClipRef, type Marker, type Tool } from './timeline.tsx'
 import { Transcript, type Selection, type TranscriptSection } from './transcript.tsx'
 
@@ -59,6 +61,9 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
   const durations = useMemo(() => new Map([...sources].map(([id, s]) => [id, s.probe.durationMs])), [sources])
   const labels = useMemo(() => new Map([...sources].map(([id, s]) => [id, s.label])), [sources])
   const peaks = useMemo(() => new Map([...sources].flatMap(([id, s]) => (s.peaks?.status === 'ready' ? [[id, s.peaks.value] as [string, Peaks]] : []))), [sources])
+  const wordsBySource = useMemo(() => new Map([...sources].flatMap(([id, s]) => (s.words?.status === 'ready' ? [[id, s.words.value] as [string, Word[]]] : []))), [sources])
+  const cues = useMemo(() => (edit ? captionCues(edit, wordsBySource) : []), [edit, wordsBySource])
+  const [correcting, setCorrecting] = useState<string | null>(null)
   const tokensBySource = useMemo(() => new Map([...sources].flatMap(([id, s]) => (s.words?.status === 'ready' ? [[id, tokensOf(s.words.value, s.probe.durationMs)] as const] : []))), [sources])
 
   // Poll while whisper or the waveform still runs for any recording; the first payload seeds the edit.
@@ -158,6 +163,8 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
     return {
       label: source?.label ?? 'Missing source', keptMs: editedDurationMs(section.clips), durationMs: source?.probe.durationMs ?? 0, tokens,
       status: !source?.words ? 'silent' : source.words.status, kept: tokens ? tokens.map((t) => isKept(section.clips, t)) : [],
+      texts: tokens ? tokens.map((t) => (t.gap || !edit ? t.text : wordText(edit, section.sourceId, t.word, t.text))) : [],
+      edited: tokens ? tokens.map((t) => !t.gap && edit?.corrections[section.sourceId]?.[String(t.word)] !== undefined) : [],
     }
   }), [edit, sources, tokensBySource])
 
@@ -206,6 +213,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
 
   const selectWords = useCallback((next: Selection | null) => {
     setSelection(next)
+    setCorrecting(null)
     if (next) { setSelectedClip(null); setSelectedOverlay(null) }
   }, [])
 
@@ -246,14 +254,38 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
     if (e && o) commit(upsertOverlay(e, change(o)))
   }, [commit])
   const onOverlayTime = useCallback((id: string, atMs: number, durationMs: number) => setOverlay(id, (o) => ({ ...o, atMs, durationMs })), [setOverlay])
-  const onOverlayBox = useCallback((id: string, box: Box) => setOverlay(id, (o) => ({ ...o, box })), [setOverlay])
+  const onOverlayBox = useCallback((id: string, box: Box) => {
+    const e = editRef.current
+    if (id === CAPTIONS_ID) { if (e) commit({ ...e, captions: { ...e.captions, box } }) } else setOverlay(id, (o) => ({ ...o, box }))
+  }, [commit, setOverlay])
+
+  const setCaptions = useCallback((on: boolean) => {
+    const e = editRef.current
+    if (e) commit({ ...e, captions: { ...e.captions, on } })
+    if (!on) setSelectedOverlay((id) => (id === CAPTIONS_ID ? null : id))
+  }, [commit])
 
   const deleteOverlay = useCallback(() => {
     const e = editRef.current
     if (!e || !selectedOverlay) return
+    if (selectedOverlay === CAPTIONS_ID) return setCaptions(false)
     commit(removeOverlay(e, selectedOverlay))
     setSelectedOverlay(null)
-  }, [commit, selectedOverlay])
+  }, [commit, selectedOverlay, setCaptions])
+
+  // The spoken words in the selection: correcting them changes the script text and the captions, never the timing.
+  const selectedWords = selection && selectedTokens ? selectedTokens.slice(Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus) + 1).filter((t) => !t.gap) : []
+  const startCorrecting = useCallback(() => {
+    if (!selection || !edit || selectedWords.length === 0) return
+    const sourceId = edit.sections[selection.section]!.sourceId
+    setCorrecting(selectedWords.map((t) => wordText(edit, sourceId, t.word, t.text)).filter(Boolean).join(' '))
+  }, [selection, edit, selectedWords])
+  function applyCorrection(text: string) {
+    if (!selection || !edit) return
+    commit(correct(edit, edit.sections[selection.section]!.sourceId, selectedWords.map((t) => t.word), text))
+    setCorrecting(null)
+    setSelection(null)
+  }
 
   function addToScript(source: SourceInfo) {
     if (!edit) return
@@ -289,13 +321,14 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
       else if (remove && clipRef) { deleteClip(); event.preventDefault() }
       else if (remove && selectedOverlay) { deleteOverlay(); event.preventDefault() }
       else if (key === 'r' && selection && selectionHasCut) { restoreSelection(); event.preventDefault() }
+      else if (key === 'enter' && selection) { startCorrecting(); event.preventDefault() }
       else if (key === 'x') chooseTool('blade')
       else if (key === 'a') chooseTool('select')
       else if (key === 'escape') { setSelection(null); setSelectedClip(null); setSelectedOverlay(null) }
     }
     window.addEventListener('keydown', keyDown)
     return () => window.removeEventListener('keydown', keyDown)
-  }, [step, togglePlayback, cutSelection, restoreSelection, deleteClip, deleteOverlay, chooseTool, selection, selectionHasCut, clipRef, selectedOverlay])
+  }, [step, togglePlayback, cutSelection, restoreSelection, startCorrecting, deleteClip, deleteOverlay, chooseTool, selection, selectionHasCut, clipRef, selectedOverlay])
 
   async function startExport() {
     if (!edit) return
@@ -309,7 +342,8 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
       setSaveState('saved')
       const width = outputFrame(edit, sources).width
       const text = Object.fromEntries(edit.overlays.flatMap((o) => { const url = overlayImage(o, width); return url ? [[o.id, url]] : [] }))
-      const { jobId } = await api.startExport(slug, saved, text)
+      const captionWidth = edit.captions.box.w * width
+      const { jobId } = await api.startExport(slug, saved, text, { cues: cues.map((c) => captionImage(c.text, captionWidth).url), blank: captionImage('', captionWidth).url })
       for (;;) {
         await new Promise((done) => setTimeout(done, 1000))
         const job = await api.exportJob(jobId)
@@ -339,8 +373,9 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
             const w = Math.min(0.6, 0.6 * (frame.height / frame.width) * aspect)
             addOverlay({ kind: 'media', sourceId: source.id, offsetMs: 0 }, source.kind === 'video' ? Math.min(MEDIA_MS, source.probe.durationMs) : MEDIA_MS, { x: (1 - w) / 2, y: 0.08, w })
           }}
-          onText={() => addOverlay({ kind: 'text', text: 'Your text here' }, TEXT_MS, { x: 0.1, y: 0.68, w: 0.8 })}
+          onText={() => addOverlay({ kind: 'text', text: 'Your text here' }, TEXT_MS, { x: 0.1, y: 0.3, w: 0.8 })}
           onImport={importSource} />
+        <Button variant={edit?.captions.on ? 'secondary' : 'outline'} size="sm" aria-pressed={edit?.captions.on ?? false} disabled={!edit} onClick={() => edit && setCaptions(!edit.captions.on)}><Captions /> Captions</Button>
         <Button variant="outline" size="sm" onClick={() => setShowCuts((s) => !s)}>{showCuts ? <EyeOff /> : <Eye />} {showCuts ? 'Collapse cuts' : 'Show cuts'}</Button>
         {exportState.phase === 'running'
           ? <div className="ed-export-progress"><Progress value={exportState.progress * 100} aria-label="Export progress" /><span className="review-muted">Rendering {Math.round(exportState.progress * 100)}%</span></div>
@@ -355,21 +390,37 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
     <div className="ed-main">
       <section className="ed-left" aria-label="Transcript editor">
         <div className="ed-selection-bar" data-active={selection !== null || undefined}>
-          {selection
+          {selection && correcting !== null
+            ? <div className="ed-correct">
+              <Input aria-label="Corrected text" autoFocus value={correcting} onChange={(event) => setCorrecting(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') { applyCorrection(correcting); event.preventDefault() }
+                  if (event.key === 'Escape') { setCorrecting(null); event.preventDefault() }
+                }} />
+              <Button size="sm" onClick={() => applyCorrection(correcting)}>Apply</Button>
+              <span className="review-muted">Changes the words and captions, not the timing</span>
+            </div>
+            : selection
             ? <>
               <Button size="sm" variant="outline" disabled={!selectionHasKept} onClick={cutSelection}><Scissors /> Cut <kbd>⌫</kbd></Button>
               <Button size="sm" variant="outline" disabled={!selectionHasCut} onClick={restoreSelection}><RotateCcw /> Restore <kbd>R</kbd></Button>
+              <Button size="sm" variant="outline" disabled={selectedWords.length === 0} onClick={startCorrecting}><Pencil /> Edit text <kbd>⏎</kbd></Button>
               <span className="review-muted">{Math.abs(selection.focus - selection.anchor) + 1} selected in {selectedSection ? labels.get(selectedSection.sourceId) : ''} · Esc to clear</span>
             </>
-            : <span className="review-muted">The full script of every recording. Drag across words (or double-click one) to select; Delete cuts them, R restores. Click a word to jump there.</span>}
+            : <span className="review-muted">The full script of every recording, and the source of the captions. Select words to cut (⌫), restore (R), or fix their text (⏎). Click a word to jump there.</span>}
         </div>
         {edit && <Transcript sections={transcriptSections} current={current} follow={playing} selection={selection} showCuts={showCuts}
           onSelect={selectWords} onSeek={seekSource} onMoveSection={(from, to) => edit && commit(moveSection(edit, from, to))}
           onRemoveSection={(s) => edit && edit.sections.length > 1 && commit(removeSection(edit, s))} />}
       </section>
       <section className="ed-right" aria-label="Preview">
-        {edit && <Preview ref={preview} edit={edit} sources={sources} pos={pos} playing={playing} selectedOverlay={selectedOverlay}
+        {edit && <Preview ref={preview} edit={edit} sources={sources} pos={pos} cues={cues} playing={playing} selectedOverlay={selectedOverlay}
           onPos={onPos} onPlaying={setPlaying} onSelectOverlay={selectOverlay} onOverlayBox={onOverlayBox} />}
+        {selectedOverlay === CAPTIONS_ID && <div className="ed-inspector" aria-label="Captions">
+          <span>Captions</span>
+          <span className="review-muted">Generated from the script. Fix a word by selecting it and pressing ⏎. Drag on the video to move, corner to resize.</span>
+          <Button variant="ghost" size="sm" onClick={() => setCaptions(false)}><Trash2 /> Hide captions</Button>
+        </div>}
         {overlay && <div className="ed-inspector" aria-label="Overlay">
           {overlay.content.kind === 'text'
             ? <Textarea aria-label="Overlay text" key={`${overlay.id}:${overlay.content.text}`} defaultValue={overlay.content.text} rows={2}

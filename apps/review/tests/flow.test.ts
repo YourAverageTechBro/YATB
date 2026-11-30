@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { runCli } from '../server/cli.ts'
+import { withDefaults } from '../shared/edit.ts'
 import { createMedia } from '../server/media.ts'
 import { openStore, type Store } from '../server/store.ts'
 
@@ -77,7 +78,7 @@ describe('review loop', () => {
     expect([main!.label, cta!.label, cta!.kind]).toEqual(['Main take', 'cta', 'video'])
     expect(store.addSource({ slug: 'demo', file: 'cut.mp4', cwd: dir }).id).toBe(main!.id)
 
-    const saved = store.saveEdit('demo', { sections: [{ sourceId: main!.id, clips: [{ startMs: 0, endMs: 1000 }, { startMs: 2000, endMs: 5000 }] }, { sourceId: cta!.id, clips: [{ startMs: 0, endMs: 500 }] }], overlays: [] })
+    const saved = store.saveEdit('demo', withDefaults({ sections: [{ sourceId: main!.id, clips: [{ startMs: 0, endMs: 1000 }, { startMs: 2000, endMs: 5000 }] }, { sourceId: cta!.id, clips: [{ startMs: 0, endMs: 500 }] }], overlays: [] }))
     store.postDraft({ slug: 'demo', file: 'cut.mp4', cwd: dir, editRevision: saved.revision })
     const edl = JSON.parse(cli('edl', 'demo'))
     expect(edl).toMatchObject({ revision: 1, renderedAs: [1], editedDurationMs: 4500 })
@@ -114,7 +115,7 @@ describe('review loop', () => {
     const [source] = store.getProject('old').sources
     expect(store.getProject('old').sources).toHaveLength(1)
     expect(source!.filePath).toBe(join(dir, 'cut.mp4'))
-    expect(store.getEdit('old')!.edit).toEqual({ sections: [{ sourceId: source!.id, clips: [{ startMs: 0, endMs: 900 }] }], overlays: [] })
+    expect(store.getEdit('old')!.edit).toEqual(withDefaults({ sections: [{ sourceId: source!.id, clips: [{ startMs: 0, endMs: 900 }] }], overlays: [] }))
     store.close()
 
     // An older server still on the per-draft editor keeps saving; the next open picks that edit up without duplicating the first.

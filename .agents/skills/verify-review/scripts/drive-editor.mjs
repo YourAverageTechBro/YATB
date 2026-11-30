@@ -51,10 +51,13 @@ function pixels(file, atMs, box) {
 const scratch = mkdtempSync(join(tmpdir(), 'verify-review-'))
 const logo = join(scratch, 'logo.png')
 execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0xFF00FF:s=400x200', '-frames:v', '1', logo])
-cli('source', SLUG, FIXTURE, '--label', 'Main take', '--title', 'Editor verification')
-cli('source', SLUG, SECOND, '--label', 'CTA')
+const added = [cli('source', SLUG, FIXTURE, '--label', 'Main take', '--title', 'Editor verification'), cli('source', SLUG, SECOND, '--label', 'CTA')]
 const project = (await api(`/api/projects/${SLUG}`)).body
 const [main, cta] = project.sources
+// The CLI transcribes each recording before it returns, so the editor never opens on a spinner.
+const firstLoad = (await api(`/api/projects/${SLUG}/editor`)).body
+assert(added.every((out) => /Transcribed \d+ words\. Ready to edit\./.test(out)) && firstLoad.sources.every((s) => s.words?.status === 'ready' && s.peaks?.status === 'ready'),
+  `review -- source transcribes before returning: ${added.map((out) => /Transcribed (\d+)/.exec(out)?.[1]).join(' + ')} words, ready on the editor's first load`)
 const state = async () => (await api(`/api/projects/${SLUG}/editor`)).body
 const edit = async () => (await state()).base.edit
 
@@ -273,6 +276,27 @@ try {
   await page.waitForTimeout(400)
   await shot('06-overlays')
 
+  // Captions come from the script: the preview shows the line under the playhead, and fixing a word fixes its caption.
+  const caption = page.getByRole('img', { name: 'Caption' })
+  const fixWord = (await page.$$eval('.ed-transcript [data-s="0"][data-i]:not([data-cut]):not([data-gap])', (els) => els.map((e) => Number(e.dataset.i))))[3]
+  const heard = await token(0, fixWord).textContent()
+  await token(0, fixWord).click()
+  await page.waitForTimeout(300)
+  assert((await caption.getAttribute('alt')).split(' ').includes(heard), `the preview caption shows the script line under the playhead ("${await caption.getAttribute('alt')}")`)
+  await token(0, fixWord).dblclick()
+  await page.keyboard.press('Enter')
+  const fix = page.getByRole('textbox', { name: 'Corrected text' })
+  assert(await fix.inputValue() === heard, 'Enter on a selected word opens it for editing with its current text')
+  await fix.fill('GLENDEE')
+  await saved(() => fix.press('Enter'))
+  e = await edit()
+  assert(e.corrections[main.id]?.[String(fixWord)] === 'GLENDEE' && await token(0, fixWord).textContent() === 'GLENDEE', `editing "${heard}" to GLENDEE saves a correction and the script shows it`)
+  await token(0, fixWord).click()
+  await page.waitForTimeout(300)
+  assert((await caption.getAttribute('alt')).includes('GLENDEE'), `the caption updates from the corrected script ("${await caption.getAttribute('alt')}")`)
+  assert(kept(e.sections[0].clips) === kept((await edit()).sections[0].clips), 'correcting text leaves the timing untouched')
+  await shot('06b-caption-corrected')
+
   // Playback runs off the end of the main take straight into the CTA recording, skipping cuts in both.
   e = await edit()
   const mainKept = e.sections[0].clips
@@ -321,6 +345,15 @@ try {
   const titleOn = pixels(v1.filePath, moved.atMs + 300, titleBox).white
   const titleOff = pixels(v1.filePath, moved.atMs + moved.durationMs + 500, titleBox).white
   assert(titleOn > titleOff + 0.02, `the white title text is burned in where it was dragged (${(titleOn * 100).toFixed(1)}% white pixels vs ${(titleOff * 100).toFixed(1)}% after it ends)`)
+  const exported = JSON.parse(cli('edl', SLUG, '--version', '1')).captions
+  const fixedCue = exported.cues.find((c) => c.text.includes('GLENDEE'))
+  const gap = exported.cues.find((c, i) => (exported.cues[i + 1]?.atMs ?? Infinity) - c.endMs > 800)
+  assert(fixedCue && gap, `the exported edit's captions carry the correction ("${fixedCue?.text}") among ${exported.cues.length} cues`)
+  const cb = exported.box
+  const captionBox = { x: cb.x * W, y: cb.y * H, w: cb.w * W, h: cb.w * W * 0.25 }
+  const capOn = pixels(v1.filePath, (fixedCue.atMs + fixedCue.endMs) / 2, captionBox).white
+  const capOff = pixels(v1.filePath, gap.endMs + 400, captionBox).white
+  assert(capOn > capOff + 0.01, `captions are burned into the export (${(capOn * 100).toFixed(1)}% white pixels during the corrected line vs ${(capOff * 100).toFixed(1)}% in a pause)`)
 
   // Comments on v1 are pinned to the recordings: reopening v1's edit places them, and they follow later cuts.
   await page.getByRole('button', { name: 'Open v1' }).click()
@@ -351,8 +384,8 @@ try {
 
   // Agents read the same edit back through the CLI.
   const json = JSON.parse(cli('edl', SLUG, '--version', '1'))
-  assert(json.revision === editRevision && json.sections.map((s) => s.label).join(',') === 'Main take,CTA' && json.overlays.length === 2 && json.sections[0].keptText?.length > 0,
-    `review -- edl --version 1 returns r${json.revision}: ${json.sections.length} sections, ${json.overlays.length} overlays, kept text per section`)
+  assert(json.revision === editRevision && json.sections.map((s) => s.label).join(',') === 'Main take,CTA' && json.overlays.length === 2 && json.sections[0].keptText?.includes('GLENDEE'),
+    `review -- edl --version 1 returns r${json.revision}: ${json.sections.length} sections, ${json.overlays.length} overlays, kept text with the correction`)
   writeFileSync(join(OUT, 'edl.json'), JSON.stringify(json, null, 2))
   console.log(`PASS ${SLUG}: evidence in ${OUT}`)
 } catch (error) {

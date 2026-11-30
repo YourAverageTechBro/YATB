@@ -153,3 +153,8 @@ body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--foreground);
 .ed-overlay-bar span:not(.ed-handle) { overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
 .ed-overlay-bar[data-selected] { border: 2px solid oklch(0.78 0.16 75); }
 .ed-overlay-bar .ed-handle { width: 6px; }
+.ed-token[data-edited] { text-decoration: underline dotted color-mix(in oklch, oklch(0.62 0.19 255) 80%, transparent); text-underline-offset: 4px; }
+.ed-token[data-blank] { opacity: .4; font-style: italic; }
+.ed-correct { display: flex; flex: 1; align-items: center; gap: 8px; }
+.ed-correct input { flex: 1; }
+.ed-captions > img { pointer-events: none; }

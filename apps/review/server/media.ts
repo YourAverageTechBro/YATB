@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { ReviewError } from '../shared/domain.ts'
-import type { Edit, SourceKind } from '../shared/edit.ts'
+import type { Cue, Edit, SourceKind } from '../shared/edit.ts'
 import type { Clip, Job, Peaks, Probe, Word } from '../shared/edl.ts'
 
 const run = promisify(execFile)
@@ -116,8 +116,24 @@ function sectionGraph(lines: string[], input: number, clips: readonly Clip[], pr
   return lengthS * 1000
 }
 
+// An ffconcat playlist of caption images: transparent blank between cues, each cue's image for exactly its time.
+export function captionPlaylist(cues: readonly Cue[], durationMs: number, cueFile: (index: number) => string, blankFile: string): string {
+  const lines = ['ffconcat version 1.0']
+  const show = (file: string, ms: number) => { if (ms > 0) lines.push(`file '${file}'`, `duration ${s6(ms)}`) }
+  let at = 0
+  cues.forEach((cue, i) => {
+    show(blankFile, cue.atMs - at)
+    show(cueFile(i), cue.endMs - Math.max(at, cue.atMs))
+    at = Math.max(at, cue.endMs)
+  })
+  show(blankFile, durationMs - at)
+  // The concat demuxer drops the last entry's duration unless the file is listed once more.
+  lines.push(`file '${blankFile}'`)
+  return lines.join('\n') + '\n'
+}
+
 // The output takes the first section's frame size and rate. Sections play in order; overlays draw on top in list order.
-export function exportPlan(edit: Edit, sources: ReadonlyMap<string, RenderSource>, textImages: ReadonlyMap<string, string>): ExportPlan {
+export function exportPlan(edit: Edit, sources: ReadonlyMap<string, RenderSource>, textImages: ReadonlyMap<string, string>, captionPlaylistFile: string | null = null): ExportPlan {
   const source = (id: string) => {
     const found = sources.get(id)
     if (!found) throw new ReviewError(`source ${id} is not in this project`, 422)
@@ -158,10 +174,17 @@ export function exportPlan(edit: Edit, sources: ReadonlyMap<string, RenderSource
       }
     }
     lines.push(`[${input}:v]${chain},format=yuva420p,setpts=PTS-STARTPTS+${at}/TB[o${j}]`)
-    const next = j === edit.overlays.length - 1 ? 'v' : `ov${j}`
+    const next = j === edit.overlays.length - 1 && !captionPlaylistFile ? 'v' : `ov${j}`
     lines.push(`[${base}][o${j}]overlay=x=${Math.round(overlay.box.x * W)}:y=${Math.round(overlay.box.y * H)}:eof_action=pass:enable='between(t,${at},${s6(overlay.atMs + overlay.durationMs)})'[${next}]`)
     base = next
   })
+  // Captions draw last, above every overlay.
+  if (captionPlaylistFile) {
+    const input = inputs.push(['-f', 'concat', '-safe', '0', '-i', captionPlaylistFile]) - 1
+    lines.push(`[${input}:v]scale=${even(edit.captions.box.w * W)}:-2,format=yuva420p,setpts=PTS-STARTPTS[cap]`)
+    lines.push(`[${base}][cap]overlay=x=${Math.round(edit.captions.box.x * W)}:y=${Math.round(edit.captions.box.y * H)}:eof_action=pass[v]`)
+    base = 'v'
+  }
   if (base === 'base') lines.push('[base]null[v]')
   return { inputs, filter: lines.join(';\n'), durationMs }
 }
@@ -176,6 +199,13 @@ export type Media = ReturnType<typeof createMedia>
 
 export function createMedia(root: string) {
   const running = new Map<string, Promise<unknown>>()
+  // One whisper at a time: warming every recording at startup must not start a dozen transcriptions at once.
+  let whisperQueue: Promise<unknown> = Promise.resolve()
+  const oneAtATime = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = whisperQueue.then(work)
+    whisperQueue = next.catch(() => {})
+    return next
+  }
   const failures = new Map<string, string>()
 
   function dirFor(file: string): string {
@@ -224,7 +254,7 @@ export function createMedia(root: string) {
   }
 
   function transcribe(file: string): Job<Word[]> {
-    return cached(file, 'words.json', async (dir) => {
+    return cached(file, 'words.json', (dir) => oneAtATime(async () => {
       const model = whisperModel()
       if (!model) throw new Error('No whisper model found. Put a ggml-*.bin in ~/.yatb-review/models or set YATB_WHISPER_MODEL.')
       const wav = join(dir, 'a16k.wav')
@@ -232,7 +262,7 @@ export function createMedia(root: string) {
       await run('whisper-cli', ['-m', model, '-f', wav, '-ml', '1', '-sow', '-oj', '-of', join(dir, 'whisper'), '-np', '--prompt', WHISPER_PROMPT], { maxBuffer: 64 * 1024 * 1024 })
       unlinkSync(wav)
       return wordsFromWhisper(JSON.parse(readFileSync(join(dir, 'whisper.json'), 'utf8')))
-    })
+    }))
   }
 
   function peaks(file: string): Job<Peaks> {
@@ -246,6 +276,16 @@ export function createMedia(root: string) {
     probe,
     transcribe,
     peaks,
+    // Transcribes and measures a recording now, so its editor opens ready. Files without audio only need the probe.
+    async prepare(file: string): Promise<{ words: Job<Word[]> | null; peaks: Job<Peaks> | null }> {
+      const info = await probe(file)
+      if (!info.hasAudio) return { words: null, peaks: null }
+      for (;;) {
+        const result = { words: transcribe(file), peaks: peaks(file) }
+        if (result.words.status !== 'pending' && result.peaks.status !== 'pending') return result
+        await new Promise((done) => setTimeout(done, 500))
+      }
+    },
     cachedWords: (file: string) => readCache<Word[]>(file, 'words.json'),
     cachedProbe: (file: string) => readCache<Probe>(file, 'probe-v2.json'),
     // Writes to a temporary name and hard-links into place, so an existing render is never overwritten.

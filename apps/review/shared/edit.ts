@@ -1,5 +1,5 @@
 import { ReviewError } from './domain.ts'
-import { MIN_CLIP_MS, clipIndexAt, editedDurationMs, editedToSource, normalize, playableSource, sourceToEdited, type Clip } from './edl.ts'
+import { MIN_CLIP_MS, clipIndexAt, editedDurationMs, editedToSource, isKept, normalize, playableSource, sourceToEdited, type Clip, type Word } from './edl.ts'
 
 // A project's edit is always made of its original recordings. Each script section plays kept clips (source ms, sorted) of one
 // source; sections play in order. Overlays sit on top, placed in edited time.
@@ -10,12 +10,68 @@ export type Section = Readonly<{ sourceId: string; clips: readonly Clip[] }>
 export type Box = Readonly<{ x: number; y: number; w: number }>
 export type OverlayContent = Readonly<{ kind: 'media'; sourceId: string; offsetMs: number }> | Readonly<{ kind: 'text'; text: string }>
 export type Overlay = Readonly<{ id: string; atMs: number; durationMs: number; box: Box; content: OverlayContent }>
-export type Edit = Readonly<{ sections: readonly Section[]; overlays: readonly Overlay[] }>
+// Captions are always the edit's own transcript: the kept words, with Thomas's text corrections, in a box he can move.
+export type Captions = Readonly<{ on: boolean; box: Box }>
+// Corrected text per recording, keyed by word index in that recording's transcript. An empty string hides the word.
+export type Corrections = Readonly<Record<string, Readonly<Record<string, string>>>>
+export type Edit = Readonly<{ sections: readonly Section[]; overlays: readonly Overlay[]; captions: Captions; corrections: Corrections }>
+export type Cue = Readonly<{ atMs: number; endMs: number; text: string }>
 export type EditRevision = Readonly<{ projectSlug: string; revision: number; edit: Edit; createdAt: number }>
 export type Pos = Readonly<{ section: number; sourceMs: number }>
 export type PlacedClip = Clip & Readonly<{ section: number; index: number; sourceId: string; atMs: number }>
 
 export const MAX_TEXT_LENGTH = 500
+export const DEFAULT_CAPTIONS: Captions = { on: true, box: { x: 0.08, y: 0.7, w: 0.84 } }
+const CUE_WORDS = 4
+const CUE_CHARS = 24
+const CUE_GAP_MS = 500
+const CUE_HOLD_MS = 400
+const MAX_CORRECTION = 200
+
+// Edits saved before captions existed lack the newer fields.
+export function withDefaults(edit: Pick<Edit, 'sections' | 'overlays'> & Partial<Edit>): Edit {
+  return { sections: edit.sections, overlays: edit.overlays, captions: edit.captions ?? DEFAULT_CAPTIONS, corrections: edit.corrections ?? {} }
+}
+
+export function wordText(edit: Edit, sourceId: string, index: number, original: string): string {
+  return edit.corrections[sourceId]?.[String(index)] ?? original
+}
+
+// Replaces the text of a run of words. Equal word counts map one to one; otherwise the first word takes the whole text and the
+// rest go blank, so timing stays with the recording.
+export function correct(edit: Edit, sourceId: string, indices: readonly number[], text: string): Edit {
+  const replacement = text.trim().split(/\s+/).filter(Boolean)
+  const next = { ...(edit.corrections[sourceId] ?? {}) }
+  indices.forEach((index, k) => {
+    next[String(index)] = replacement.length === indices.length ? replacement[k]! : k === 0 ? replacement.join(' ') : ''
+  })
+  return { ...edit, corrections: { ...edit.corrections, [sourceId]: next } }
+}
+
+// The kept words of every section in edited time, grouped into short caption lines that break at punctuation and pauses.
+export function captionCues(edit: Edit, words: ReadonlyMap<string, readonly Word[]>): Cue[] {
+  const starts = sectionStarts(edit)
+  const cues: { atMs: number; endMs: number; words: string[] }[] = []
+  edit.sections.forEach((section, s) => {
+    let open: (typeof cues)[number] | null = null
+    for (const [index, word] of (words.get(section.sourceId) ?? []).entries()) {
+      if (!isKept(section.clips, word)) continue
+      const text = wordText(edit, section.sourceId, index, word.text).trim()
+      if (!text) continue
+      const atMs = starts[s]! + sourceToEdited(section.clips, word.startMs)
+      const endMs = Math.max(atMs + 1, starts[s]! + sourceToEdited(section.clips, word.endMs))
+      const full = open && (open.words.length >= CUE_WORDS || open.words.join(' ').length + text.length + 1 > CUE_CHARS || atMs - open.endMs > CUE_GAP_MS)
+      if (!open || full) cues.push(open = { atMs, endMs, words: [] })
+      open.words.push(text)
+      open.endMs = endMs
+      if (/[.?!,;:]$/.test(text)) open = null
+    }
+  })
+  return cues.map((cue, i) => {
+    const next = cues[i + 1]?.atMs ?? Infinity
+    return { atMs: cue.atMs, endMs: Math.min(next, next - cue.endMs < CUE_HOLD_MS ? next : cue.endMs + CUE_HOLD_MS), text: cue.words.join(' ') }
+  })
+}
 
 export function sectionStarts(edit: Edit): number[] {
   let at = 0
@@ -111,15 +167,33 @@ function finite(value: unknown, name: string): number {
   return value
 }
 
+function parseBox(value: unknown): Box {
+  const box = (value ?? {}) as Record<string, unknown>
+  const parsed = { x: finite(box.x, 'box.x'), y: finite(box.y, 'box.y'), w: finite(box.w, 'box.w') }
+  if (parsed.w < 0.02 || parsed.w > 4 || Math.abs(parsed.x) > 4 || Math.abs(parsed.y) > 4) throw new ReviewError('box is out of range')
+  return parsed
+}
+
+function parseCorrections(value: unknown, sources: SourceLimits): Corrections {
+  if (value === undefined) return {}
+  if (typeof value !== 'object' || value === null) throw new ReviewError('corrections must be an object')
+  let count = 0
+  return Object.fromEntries(Object.entries(value).map(([sourceId, words]) => {
+    if (!sources.has(sourceId) || typeof words !== 'object' || words === null) throw new ReviewError('corrections must be keyed by project sources')
+    return [sourceId, Object.fromEntries(Object.entries(words).map(([index, text]) => {
+      if (!/^\d{1,6}$/.test(index) || typeof text !== 'string' || text.length > MAX_CORRECTION || ++count > 20_000) throw new ReviewError('each correction maps a word index to at most 200 characters')
+      return [index, text.trim()]
+    }))]
+  }))
+}
+
 function parseOverlay(value: unknown, sources: SourceLimits): Overlay {
   const o = (value ?? {}) as Record<string, unknown>
-  const box = (o.box ?? {}) as Record<string, unknown>
   const content = (o.content ?? {}) as Record<string, unknown>
   if (typeof o.id !== 'string' || !/^[\w-]{1,64}$/.test(o.id)) throw new ReviewError('overlay id must be 1-64 word characters')
   const atMs = Math.max(0, Math.round(finite(o.atMs, 'overlay atMs')))
   let durationMs = Math.round(finite(o.durationMs, 'overlay durationMs'))
-  const parsedBox = { x: finite(box.x, 'box.x'), y: finite(box.y, 'box.y'), w: finite(box.w, 'box.w') }
-  if (parsedBox.w < 0.02 || parsedBox.w > 4 || Math.abs(parsedBox.x) > 4 || Math.abs(parsedBox.y) > 4) throw new ReviewError('overlay box is out of range')
+  const parsedBox = parseBox(o.box)
   let parsed: OverlayContent
   if (content.kind === 'text') {
     const text = typeof content.text === 'string' ? content.text.trim() : ''
@@ -156,5 +230,10 @@ export function parseEdit(input: unknown, sources: SourceLimits): Edit {
     return { sourceId: String(s.sourceId), clips }
   }).filter((s) => s.clips.length > 0)
   if (sections.length === 0) throw new ReviewError('an edit must keep at least one clip')
-  return { sections, overlays: value.overlays.map((o) => parseOverlay(o, sources)) }
+  const captions = (value.captions ?? DEFAULT_CAPTIONS) as Record<string, unknown>
+  if (typeof captions.on !== 'boolean') throw new ReviewError('captions.on must be true or false')
+  return {
+    sections, overlays: value.overlays.map((o) => parseOverlay(o, sources)),
+    captions: { on: captions.on, box: parseBox(captions.box) }, corrections: parseCorrections(value.corrections, sources),
+  }
 }
