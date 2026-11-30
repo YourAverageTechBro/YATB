@@ -9,6 +9,9 @@ import { withDefaults } from '../shared/edit.ts'
 import { createMedia } from '../server/media.ts'
 import { openStore, type Store } from '../server/store.ts'
 
+// Cloudflare's build image has no ffmpeg; GitHub CI installs it, so the test still runs there.
+const hasFfmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true } catch { return false } })()
+
 let dir: string
 let store: Store
 const cli = (...argv: string[]) => runCli(argv, { store, media: createMedia(dir), baseUrl: 'http://127.0.0.1:3002', cwd: dir })
@@ -70,7 +73,7 @@ describe('review loop', () => {
     expect(() => store.findComment('-')).toThrow()
   })
 
-  it('edl reports the latest saved edit across recordings, and which draft each edit became', () => {
+  it.skipIf(!hasFfmpeg)('edl reports the latest saved edit across recordings, and which draft each edit became', () => {
     for (const name of ['cut.mp4', 'cta.mp4']) execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=d=1:s=64x64', join(dir, name)])
     expect(cli('source', 'demo', 'cut.mp4', '--label', 'Main take')).toContain('/#/p/demo/edit')
     cli('source', 'demo', 'cta.mp4')
