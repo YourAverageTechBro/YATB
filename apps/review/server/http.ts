@@ -3,9 +3,9 @@ import { createReadStream, mkdirSync, rmSync, statSync, writeFileSync } from 'no
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join } from 'node:path'
 import { ReviewError, parseSlug, parseStatus, type Draft } from '../shared/domain.ts'
-import { captionCues, parseEdit, positionAt, totalMs, withDefaults, type Cue, type Edit, type EditRevision, type Source } from '../shared/edit.ts'
+import { parseEdit, positionAt, totalMs, withDefaults, type Edit, type EditRevision, type Source } from '../shared/edit.ts'
 import { fullClip, type ExportJob, type Job, type Peaks, type Probe, type Word } from '../shared/edl.ts'
-import { assertMedia, captionPlaylist, exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
+import { assertMedia, captionPlaylist, editCues, exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
 import type { Store } from './store.ts'
 
 export type SourceInfo = Source & Readonly<{ probe: Probe; words: Job<Word[]> | null; peaks: Job<Peaks> | null }>
@@ -112,8 +112,7 @@ function withoutMissing(edit: Edit, readable: ReadonlySet<string>): Edit {
 }
 
 // Where a draft's comment sits in the recordings: through the edit it was rendered from, or directly when the draft file is itself a source.
-function markerSource(store: Store, sources: readonly Source[], draft: Draft, atMs: number): { sourceId: string; sourceMs: number } | null {
-  const made = draft.editRevision === null ? undefined : store.getEdit(draft.projectSlug, draft.editRevision)
+function markerSource(sources: readonly Source[], draft: Draft, made: EditRevision | undefined, atMs: number): { sourceId: string; sourceMs: number } | null {
   if (made) {
     const pos = positionAt(made.edit, atMs)
     const section = made.edit.sections[pos.section]
@@ -145,10 +144,11 @@ async function editorPayload({ store, media }: Context, slug: string, version: n
   const fresh = withDefaults({ sections: [{ sourceId: (own ?? first).id, clips: fullClip((own ?? first).probe.durationMs) }], overlays: [] })
   const saved = made ?? latest
   const kept = saved && withoutMissing(saved.edit, ids)
-  const base = saved && kept && kept.sections.length > 0 ? { ...saved, edit: kept } : { projectSlug: project.project.slug, revision: 0, edit: fresh, createdAt: 0 }
+  const base = kept && kept.sections.length > 0 ? { ...saved, edit: kept } : { projectSlug: project.project.slug, revision: 0, edit: fresh, createdAt: 0 }
+  const rendered = draft?.editRevision != null ? store.getEdit(project.project.slug, draft.editRevision) : undefined
   const markers = draft ? project.comments.filter((c) => c.draftId === draft.id && c.parentId === null).flatMap((c) => {
-    const start = markerSource(store, project.sources, draft, c.anchor.kind === 'point' ? c.anchor.atMs : c.anchor.startMs)
-    const end = c.anchor.kind === 'range' ? markerSource(store, project.sources, draft, c.anchor.endMs) : null
+    const start = markerSource(project.sources, draft, rendered, c.anchor.kind === 'point' ? c.anchor.atMs : c.anchor.startMs)
+    const end = c.anchor.kind === 'range' ? markerSource(project.sources, draft, rendered, c.anchor.endMs) : null
     return start ? [{ id: c.id, body: c.body, status: c.status ?? 'open', ...start, endSourceMs: end?.sourceId === start.sourceId ? end.sourceMs : null }] : []
   }) : []
   return { sources, missing, base, latestRevision: latest?.revision ?? 0, markers }
@@ -158,13 +158,6 @@ function decodePng(dataUrl: unknown): Buffer {
   const match = typeof dataUrl === 'string' ? /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl) : null
   if (!match) throw new ReviewError('text overlay images must be PNG data URLs')
   return Buffer.from(match[1]!, 'base64')
-}
-
-// The cues the server computes from the saved edit and cached transcripts; the browser renders one image per cue, in this order.
-function editCues(media: Media, sources: readonly Source[], edit: Edit): Cue[] {
-  if (!edit.captions.on) return []
-  const words = new Map(sources.flatMap((s) => { const w = media.cachedWords(s.filePath); return w ? [[s.id, w] as const] : [] }))
-  return captionCues(edit, words)
 }
 
 type CaptionImages = Readonly<{ cues: readonly unknown[]; blank: unknown }>

@@ -143,10 +143,6 @@ export function moveSection(edit: Edit, from: number, to: number): Edit {
   return { ...edit, sections }
 }
 
-export function removeSection(edit: Edit, section: number): Edit {
-  return { ...edit, sections: edit.sections.filter((_, i) => i !== section) }
-}
-
 export function upsertOverlay(edit: Edit, overlay: Overlay): Edit {
   const exists = edit.overlays.some((o) => o.id === overlay.id)
   return { ...edit, overlays: exists ? edit.overlays.map((o) => (o.id === overlay.id ? overlay : o)) : [...edit.overlays, overlay] }

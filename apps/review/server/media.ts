@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { ReviewError } from '../shared/domain.ts'
-import type { Cue, Edit, SourceKind } from '../shared/edit.ts'
+import { captionCues, type Cue, type Edit, type Source, type SourceKind } from '../shared/edit.ts'
 import type { Clip, Job, Peaks, Probe, Word } from '../shared/edl.ts'
 
 const run = promisify(execFile)
@@ -13,6 +13,8 @@ const run = promisify(execFile)
 const WHISPER_PROMPT = 'Um, so, uh, I- I think, like, the the thing is... Yeah. So, um, okay.'
 
 
+// Bump the version when Probe gains fields, so older cached probes are re-read.
+const PROBE_CACHE = 'probe-v2.json'
 const PEAKS_PER_SECOND = 100
 const PEAK_SAMPLE_RATE = 8000
 // Overlap at each join; the outgoing clip's audio runs this much long so the crossfade costs no duration.
@@ -156,23 +158,12 @@ export function exportPlan(edit: Edit, sources: ReadonlyMap<string, RenderSource
   edit.overlays.forEach((overlay, j) => {
     const width = even(overlay.box.w * W)
     const at = s6(overlay.atMs)
-    let input: number
-    let chain: string
-    if (overlay.content.kind === 'text') {
-      const png = textImages.get(overlay.id)
-      if (!png) throw new ReviewError('text overlays need their rendered image; export from the editor', 422)
-      input = inputs.push(['-loop', '1', '-t', s6(overlay.durationMs), '-i', png]) - 1
-      chain = `scale=${width}:-2`
-    } else {
-      const media = source(overlay.content.sourceId)
-      if (media.kind === 'image') {
-        input = inputs.push(['-loop', '1', '-t', s6(overlay.durationMs), '-i', media.filePath]) - 1
-        chain = `scale=${width}:-2`
-      } else {
-        input = inputs.push(['-i', media.filePath]) - 1
-        chain = `trim=start=${s6(overlay.content.offsetMs)}:duration=${s6(overlay.durationMs)},scale=${width}:-2`
-      }
-    }
+    const media = overlay.content.kind === 'media' ? source(overlay.content.sourceId) : null
+    const still = media ? (media.kind === 'image' ? media.filePath : null) : textImages.get(overlay.id)
+    if (still === undefined) throw new ReviewError('text overlays need their rendered image; export from the editor', 422)
+    const input = still ? inputs.push(['-loop', '1', '-t', s6(overlay.durationMs), '-i', still]) - 1 : inputs.push(['-i', media!.filePath]) - 1
+    const trim = still || overlay.content.kind !== 'media' ? '' : `trim=start=${s6(overlay.content.offsetMs)}:duration=${s6(overlay.durationMs)},`
+    const chain = `${trim}scale=${width}:-2`
     lines.push(`[${input}:v]${chain},format=yuva420p,setpts=PTS-STARTPTS+${at}/TB[o${j}]`)
     const next = j === edit.overlays.length - 1 && !captionPlaylistFile ? 'v' : `ov${j}`
     lines.push(`[${base}][o${j}]overlay=x=${Math.round(overlay.box.x * W)}:y=${Math.round(overlay.box.y * H)}:eof_action=pass:enable='between(t,${at},${s6(overlay.atMs + overlay.durationMs)})'[${next}]`)
@@ -196,6 +187,13 @@ export function exportDir(slug: string, fallbackRoot: string): string {
 }
 
 export type Media = ReturnType<typeof createMedia>
+
+// The cues for an edit from the cached transcripts; the browser renders one caption image per cue, in this order.
+export function editCues(media: Media, sources: readonly Source[], edit: Edit): Cue[] {
+  if (!edit.captions.on) return []
+  const words = new Map(sources.flatMap((s) => { const w = media.cachedWords(s.filePath); return w ? [[s.id, w] as const] : [] }))
+  return captionCues(edit, words)
+}
 
 export function createMedia(root: string) {
   const running = new Map<string, Promise<unknown>>()
@@ -234,7 +232,7 @@ export function createMedia(root: string) {
   }
 
   async function probe(file: string): Promise<Probe> {
-    const path = join(dirFor(file), 'probe-v2.json')
+    const path = join(dirFor(file), PROBE_CACHE)
     if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8')) as Probe
     const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,avg_frame_rate,width,height:stream_side_data=rotation', '-of', 'json', file])
     const info = JSON.parse(stdout) as { format: { duration?: string }; streams: { codec_type: string; avg_frame_rate: string; width?: number; height?: number; side_data_list?: { rotation?: number }[] }[] }
@@ -287,7 +285,7 @@ export function createMedia(root: string) {
       }
     },
     cachedWords: (file: string) => readCache<Word[]>(file, 'words.json'),
-    cachedProbe: (file: string) => readCache<Probe>(file, 'probe-v2.json'),
+    cachedProbe: (file: string) => readCache<Probe>(file, PROBE_CACHE),
     // Writes to a temporary name and hard-links into place, so an existing render is never overwritten.
     async render(input: { plan: ExportPlan; outDir: string; name: string; onProgress: (fraction: number) => void }): Promise<string> {
       mkdirSync(input.outDir, { recursive: true })

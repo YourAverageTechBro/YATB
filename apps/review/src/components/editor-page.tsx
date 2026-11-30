@@ -6,7 +6,7 @@ import { Input } from '@yatb/ui/input'
 import { Textarea } from '@yatb/ui/textarea'
 import { formatTimestamp } from '../../shared/domain.ts'
 import {
-  captionCues, correct, editedAt, insertSection, locate, moveSection, positionAt, removeOverlay, removeSection, totalMs, upsertOverlay, withClips, wordText,
+  captionCues, correct, editedAt, insertSection, locate, moveSection, positionAt, removeOverlay, totalMs, upsertOverlay, withClips, wordText,
   type Box, type Edit, type Overlay, type Pos,
 } from '../../shared/edit.ts'
 import { clipIndexAt, cut, editedDurationMs, fullClip, isKept, removeClip, restore, split, tokensOf, trim, wordIndexAt, wordSpan, type Edge, type Peaks, type Word } from '../../shared/edl.ts'
@@ -64,7 +64,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
   const wordsBySource = useMemo(() => new Map([...sources].flatMap(([id, s]) => (s.words?.status === 'ready' ? [[id, s.words.value] as [string, Word[]]] : []))), [sources])
   const cues = useMemo(() => (edit ? captionCues(edit, wordsBySource) : []), [edit, wordsBySource])
   const [correcting, setCorrecting] = useState<string | null>(null)
-  const tokensBySource = useMemo(() => new Map([...sources].flatMap(([id, s]) => (s.words?.status === 'ready' ? [[id, tokensOf(s.words.value, s.probe.durationMs)] as const] : []))), [sources])
+  const tokensBySource = useMemo(() => new Map([...wordsBySource].map(([id, w]) => [id, tokensOf(w, durations.get(id)!)])), [wordsBySource, durations])
 
   // Poll while whisper or the waveform still runs for any recording; the first payload seeds the edit.
   useEffect(() => {
@@ -106,29 +106,28 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
   const historyRef = useRef(history)
   historyRef.current = history
 
+  const apply = useCallback((from: Edit, updated: History) => {
+    historyRef.current = updated
+    setHistory(updated)
+    dropStaleSelection(from, updated.present)
+    save(updated.present)
+  }, [save])
+
   const commit = useCallback((next: Edit) => {
     const h = historyRef.current
     if (!h || JSON.stringify(next) === JSON.stringify(h.present) || next.sections.length === 0) return
-    const updated = { past: [...h.past, h.present], present: next, future: [] }
-    historyRef.current = updated
-    setHistory(updated)
-    dropStaleSelection(h.present, next)
-    save(next)
-  }, [save])
+    apply(h.present, { past: [...h.past, h.present], present: next, future: [] })
+  }, [apply])
 
   const step = useCallback((direction: 'undo' | 'redo') => {
     const h = historyRef.current
     if (!h) return
     const target = direction === 'undo' ? h.past.at(-1) : h.future[0]
     if (!target) return
-    const updated = direction === 'undo'
+    apply(h.present, direction === 'undo'
       ? { past: h.past.slice(0, -1), present: target, future: [h.present, ...h.future] }
-      : { past: [...h.past, h.present], present: target, future: h.future.slice(1) }
-    historyRef.current = updated
-    setHistory(updated)
-    dropStaleSelection(h.present, target)
-    save(target)
-  }, [save])
+      : { past: [...h.past, h.present], present: target, future: h.future.slice(1) })
+  }, [apply])
 
   const editRef = useRef(edit)
   const posSource = useRef<string>(undefined)
@@ -183,7 +182,8 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
   const selectedSection = selection && edit?.sections[selection.section]
   const selectedTokens = selection ? transcriptSections[selection.section]?.tokens : null
   const selectedSpan = selection && selectedTokens?.length ? wordSpan(selectedTokens, selection.anchor, selection.focus) : null
-  const selectedKept = selection ? (transcriptSections[selection.section]?.kept ?? []).slice(Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus) + 1) : []
+  const [lo, hi] = selection ? [Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus)] : [0, -1]
+  const selectedKept = selection ? (transcriptSections[selection.section]?.kept ?? []).slice(lo, hi + 1) : []
   const selectionHasCut = selectedKept.some((k) => !k)
   const selectionHasKept = selectedKept.some(Boolean)
   const clipRef = selectedClip && edit ? (() => {
@@ -274,7 +274,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
   }, [commit, selectedOverlay, setCaptions])
 
   // The spoken words in the selection: correcting them changes the script text and the captions, never the timing.
-  const selectedWords = selection && selectedTokens ? selectedTokens.slice(Math.min(selection.anchor, selection.focus), Math.max(selection.anchor, selection.focus) + 1).filter((t) => !t.gap) : []
+  const selectedWords = selectedTokens ? selectedTokens.slice(lo, hi + 1).filter((t) => !t.gap) : []
   const startCorrecting = useCallback(() => {
     if (!selection || !edit || selectedWords.length === 0) return
     const sourceId = edit.sections[selection.section]!.sourceId
@@ -343,7 +343,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
       const width = outputFrame(edit, sources).width
       const text = Object.fromEntries(edit.overlays.flatMap((o) => { const url = overlayImage(o, width); return url ? [[o.id, url]] : [] }))
       const captionWidth = edit.captions.box.w * width
-      const { jobId } = await api.startExport(slug, saved, text, { cues: cues.map((c) => captionImage(c.text, captionWidth).url), blank: captionImage('', captionWidth).url })
+      const { jobId } = await api.startExport(slug, saved, text, { cues: cues.map((c) => captionImage(c.text, captionWidth)), blank: captionImage('', captionWidth) })
       for (;;) {
         await new Promise((done) => setTimeout(done, 1000))
         const job = await api.exportJob(jobId)
@@ -411,7 +411,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
         </div>
         {edit && <Transcript sections={transcriptSections} current={current} follow={playing} selection={selection} showCuts={showCuts}
           onSelect={selectWords} onSeek={seekSource} onMoveSection={(from, to) => edit && commit(moveSection(edit, from, to))}
-          onRemoveSection={(s) => edit && edit.sections.length > 1 && commit(removeSection(edit, s))} />}
+          onRemoveSection={(s) => edit && commit(withClips(edit, s, []))} />}
       </section>
       <section className="ed-right" aria-label="Preview">
         {edit && <Preview ref={preview} edit={edit} sources={sources} pos={pos} cues={cues} playing={playing} selectedOverlay={selectedOverlay}

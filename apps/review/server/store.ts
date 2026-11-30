@@ -164,6 +164,11 @@ export function openStore(path: string = defaultDbPath()) {
   // Edits made before sources existed were saved per draft, cutting that draft's own file. Each becomes a one-section project
   // edit. It runs on every open, inside the write lock, so a second process or an older server still writing edl_revision
   // never duplicates or loses a row. Rows whose file is gone are marked done without a source.
+  function appendEdit(slug: string, edit: Edit, createdAt: number): void {
+    db.prepare('insert into edit_revision (project_slug, revision, edit, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edit_revision where project_slug = ?')
+      .run(slug, JSON.stringify(edit), createdAt, slug)
+  }
+
   transaction(() => {
     const rows = all(`select e.*, d.project_slug, d.file_path from edl_revision e join draft d on d.id = e.draft_id
       where not exists (select 1 from edl_migrated m where m.draft_id = e.draft_id and m.revision = e.revision) order by e.created_at`)
@@ -173,8 +178,7 @@ export function openStore(path: string = defaultDbPath()) {
       const slug = String(row.project_slug)
       const source = insertSource(slug, String(row.file_path))
       const edit = withDefaults({ sections: [{ sourceId: source.id, clips: JSON.parse(String(row.clips)) }], overlays: [] })
-      db.prepare('insert into edit_revision (project_slug, revision, edit, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edit_revision where project_slug = ?')
-        .run(slug, JSON.stringify(edit), Number(row.created_at), slug)
+      appendEdit(slug, edit, Number(row.created_at))
     }
   })
 
@@ -238,8 +242,7 @@ export function openStore(path: string = defaultDbPath()) {
     saveEdit(slug: string, edit: Edit): EditRevision {
       return transaction(() => {
         if (!one('select 1 from project where slug = ?', slug)) throw new ReviewError('project not found', 404)
-        db.prepare('insert into edit_revision (project_slug, revision, edit, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edit_revision where project_slug = ?')
-          .run(slug, JSON.stringify(edit), Date.now(), slug)
+        appendEdit(slug, edit, Date.now())
         return getEdit(slug)!
       })
     },

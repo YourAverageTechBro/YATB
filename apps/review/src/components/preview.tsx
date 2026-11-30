@@ -29,7 +29,7 @@ export function outputFrame(edit: Edit, sources: ReadonlyMap<string, SourceInfo>
 }
 
 export function overlayImage(overlay: Overlay, frameWidth: number): string | null {
-  return overlay.content.kind === 'text' ? textImage(overlay.content.text, overlay.box.w * frameWidth).url : null
+  return overlay.content.kind === 'text' ? textImage(overlay.content.text, overlay.box.w * frameWidth) : null
 }
 
 // Each recording in the script has its own <video>; playback hands off between them at section boundaries.
@@ -76,16 +76,15 @@ export function Preview({ ref, edit, sources, pos, cues, playing, selectedOverla
     onPos(next)
   }
 
-  useImperativeHandle(ref, () => ({
-    seek: (next) => seek(next),
-    toggle: () => {
-      if (playing) { videoAt(posRef.current.section)?.pause(); return onPlaying(false) }
-      const start = nextPlayable(editRef.current, posRef.current) ?? nextPlayable(editRef.current, { section: 0, sourceMs: -1 })
-      if (!start) return
-      seek(start, true)
-      onPlaying(true)
-    },
-  }))
+  function toggle() {
+    if (playing) { videoAt(posRef.current.section)?.pause(); return onPlaying(false) }
+    const start = nextPlayable(editRef.current, posRef.current) ?? nextPlayable(editRef.current, { section: 0, sourceMs: -1 })
+    if (!start) return
+    seek(start, true)
+    onPlaying(true)
+  }
+
+  useImperativeHandle(ref, () => ({ seek: (next) => seek(next), toggle }))
 
   // While playing, jump over cut spans and on into the next section, so the preview plays the edit without a render.
   useEffect(() => {
@@ -168,7 +167,7 @@ export function Preview({ ref, edit, sources, pos, cues, playing, selectedOverla
       {sectionIds.map((id) => <video key={id} ref={(el) => { if (el) videos.current.set(id, el); else videos.current.delete(id) }}
         src={`/media/source/${id}`} preload="auto" playsInline data-active={id === activeId || undefined} aria-hidden={id !== activeId}
         onLoadedMetadata={(event) => { if (id === activeId) event.currentTarget.currentTime = posRef.current.sourceMs / 1000 }}
-        onClick={() => { if (!playing) { const start = nextPlayable(edit, pos); if (start) { seek(start, true); onPlaying(true) } } else { videoAt(pos.section)?.pause(); onPlaying(false) } }} />)}
+        onClick={toggle} />)}
       {edit.overlays.map((raw) => {
         const overlay = boxDrag?.id === raw.id ? { ...raw, box: boxDrag.box } : raw
         const on = visible.some((o) => o.id === raw.id)
@@ -186,7 +185,7 @@ export function Preview({ ref, edit, sources, pos, cues, playing, selectedOverla
       {edit.captions.on && <div className="ed-overlay ed-captions" data-on={cue !== undefined || undefined} data-selected={selectedOverlay === CAPTIONS_ID || undefined} data-overlay={CAPTIONS_ID}
         style={{ left: captionBox.x * stage.width, top: captionBox.y * stage.height, width: captionBox.w * stage.width }}
         onPointerDown={(event) => startBoxDrag(event, { id: CAPTIONS_ID, box: edit.captions.box }, 'move')} onPointerMove={moveBoxDrag} onPointerUp={endBoxDrag} onPointerCancel={() => setBoxDrag(null)}>
-        <img alt={cue?.text ?? ''} aria-label="Caption" src={captionImage(cue?.text ?? '', captionBox.w * frame.width).url} draggable={false} />
+        <img alt={cue?.text ?? ''} aria-label="Caption" src={captionImage(cue?.text ?? '', captionBox.w * frame.width)} draggable={false} />
         {selectedOverlay === CAPTIONS_ID && <span className="ed-overlay-resize" aria-label="Resize captions" onPointerDown={(event) => startBoxDrag(event, { id: CAPTIONS_ID, box: edit.captions.box }, 'resize')} />}
       </div>}
     </div>

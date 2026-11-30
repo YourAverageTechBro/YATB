@@ -1,10 +1,10 @@
 import { parseArgs } from 'node:util'
 import { ReviewError, parseStatus, parseSlug } from '../shared/domain.ts'
 import { collectFeedback, feedbackJson, renderFeedback } from './feedback.ts'
-import { captionCues, placedClips, sectionStarts, totalMs, withDefaults, wordText, type Edit } from '../shared/edit.ts'
-import { cutsOf, isKept, textIn, type Word } from '../shared/edl.ts'
+import { placedClips, sectionStarts, totalMs, withDefaults, wordText, type Edit } from '../shared/edit.ts'
+import { cutsOf, fullClip, isKept, textIn } from '../shared/edl.ts'
 import { resolve } from 'node:path'
-import { assertMedia, type Media } from './media.ts'
+import { assertMedia, editCues, type Media } from './media.ts'
 import type { Store } from './store.ts'
 
 export const HELP = `Usage: npm run review -- <command>
@@ -95,7 +95,7 @@ function edlJson(store: Store, media: Media, slug: string, version: string | und
   const saved = draft ? store.getEdit(slug, draft.editRevision!) : store.getEdit(slug)
   const first = sources.find((s) => s.kind === 'video')
   const firstMs = first && media.cachedProbe(first.filePath)?.durationMs
-  const edit: Edit = saved?.edit ?? withDefaults({ sections: first && firstMs ? [{ sourceId: first.id, clips: [{ startMs: 0, endMs: firstMs }] }] : [], overlays: [] })
+  const edit: Edit = saved?.edit ?? withDefaults({ sections: first && firstMs ? [{ sourceId: first.id, clips: fullClip(firstMs) }] : [], overlays: [] })
   const byId = new Map(sources.map((s) => [s.id, s]))
   const starts = sectionStarts(edit)
   const placed = placedClips(edit)
@@ -115,7 +115,7 @@ function edlJson(store: Store, media: Media, slug: string, version: string | und
     renderedAs: drafts.filter((d) => saved && d.editRevision === saved.revision).map((d) => d.version),
     editedDurationMs: totalMs(edit), sections,
     overlays: edit.overlays.map((o) => ({ ...o, ...(o.content.kind === 'media' && { label: byId.get(o.content.sourceId)?.label }) })),
-    captions: { ...edit.captions, cues: edit.captions.on ? captionCues(edit, new Map(sources.flatMap((s) => { const w = media.cachedWords(s.filePath); return w ? [[s.id, w] as [string, Word[]]] : [] }))) : [] },
+    captions: { ...edit.captions, cues: editCues(media, sources, edit) },
     corrections: edit.corrections,
   }
 }

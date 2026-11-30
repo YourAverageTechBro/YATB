@@ -1,8 +1,6 @@
 // Text overlays and captions render to a PNG once, at output resolution. The preview shows that image and the export burns the
 // same one in, so what Thomas sees is exactly what renders. Font size follows the box width, so resizing the box scales the text.
-export type TextImage = Readonly<{ url: string; aspect: number }>
-
-const cache = new Map<string, TextImage>()
+const cache = new Map<string, string>()
 const FACE = (px: number) => `700 ${px}px 'Geist Variable', system-ui, sans-serif`
 
 function wrap(ctx: CanvasRenderingContext2D, text: string, width: number): string[] {
@@ -19,7 +17,7 @@ function wrap(ctx: CanvasRenderingContext2D, text: string, width: number): strin
 }
 
 // `lines` fixes the image to that many lines tall, shrinking the font to fit, so every caption image has the same size.
-export function textImage(text: string, widthPx: number, scale = 0.1, lines?: number): TextImage {
+export function textImage(text: string, widthPx: number, scale = 0.1, lines?: number): string {
   const width = Math.max(16, Math.round(widthPx))
   const key = `${width}\0${scale}\0${lines}\0${text}`
   const hit = cache.get(key)
@@ -51,14 +49,14 @@ export function textImage(text: string, widthPx: number, scale = 0.1, lines?: nu
     ctx.strokeText(line, width / 2, y)
     ctx.fillText(line, width / 2, y)
   })
-  const image = { url: canvas.toDataURL('image/png'), aspect: canvas.width / canvas.height }
-  cache.set(key, image)
-  return image
+  const url = canvas.toDataURL('image/png')
+  cache.set(key, url)
+  return url
 }
 
-export const CAPTION_SCALE = 0.085
-export const CAPTION_LINES = 2
+const CAPTION_SCALE = 0.085
+const CAPTION_LINES = 2
 
-export function captionImage(text: string, widthPx: number): TextImage {
+export function captionImage(text: string, widthPx: number): string {
   return textImage(text, widthPx, CAPTION_SCALE, CAPTION_LINES)
 }
