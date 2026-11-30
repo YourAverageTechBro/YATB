@@ -1,30 +1,38 @@
 import { randomUUID } from 'node:crypto'
-import { createReadStream, statSync } from 'node:fs'
+import { createReadStream, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { extname } from 'node:path'
-import { ReviewError, parseStatus } from '../shared/domain.ts'
-import { cutsOf, editedDurationMs, fullClip, parseClips, type ExportJob } from '../shared/edl.ts'
-import { exportDir, type Media } from './media.ts'
+import { extname, join } from 'node:path'
+import { ReviewError, parseSlug, parseStatus, type Draft } from '../shared/domain.ts'
+import { parseEdit, positionAt, totalMs, type Edit, type EditRevision, type Source } from '../shared/edit.ts'
+import { fullClip, type ExportJob, type Job, type Peaks, type Probe, type Word } from '../shared/edl.ts'
+import { exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
 import type { Store } from './store.ts'
+
+export type SourceInfo = Source & Readonly<{ probe: Probe; words: Job<Word[]> | null; peaks: Job<Peaks> | null }>
+// A comment pinned to the recording moment it was left on, so the editor can place it wherever that moment now plays.
+export type EditorMarker = Readonly<{ id: string; body: string; status: string; sourceId: string; sourceMs: number; endSourceMs: number | null }>
+export type EditorPayload = Readonly<{ sources: readonly SourceInfo[]; base: EditRevision; latestRevision: number; markers: readonly EditorMarker[] }>
 
 type Context = Readonly<{ store: Store; media: Media; root: string; jobs: Map<string, ExportJob> }>
 
 type Next = () => void
 const MAX_JSON_BYTES = 64 * 1024
-const MIME: Record<string, string> = { '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska' }
+// An export carries the text overlays rendered to PNG by the browser.
+const MAX_EXPORT_BYTES = 32 * 1024 * 1024
+const MIME: Record<string, string> = { '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body))
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, limit = MAX_JSON_BYTES): Promise<Record<string, unknown>> {
   // Requiring JSON blocks cross-site form posts, which cannot set this header without a CORS preflight.
   if (!req.headers['content-type']?.startsWith('application/json')) throw new ReviewError('content-type must be application/json', 415)
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     size += (chunk as Buffer).length
-    if (size > MAX_JSON_BYTES) throw new ReviewError('request body too large', 413)
+    if (size > limit) throw new ReviewError('request body too large', 413)
     chunks.push(chunk as Buffer)
   }
   try {
@@ -50,69 +58,136 @@ export function parseRange(header: string | undefined, size: number): { start: n
   return start >= size || start > end ? null : { start, end }
 }
 
-function serveMedia(store: Store, draftId: string, req: IncomingMessage, res: ServerResponse): void {
-  // The path comes only from the DB row, never from the request.
-  const draft = store.getDraft(draftId)
+// The path comes only from a DB row, never from the request.
+function serveMedia(filePath: string | undefined, req: IncomingMessage, res: ServerResponse): void {
   let size = -1
-  try { if (draft) size = statSync(draft.filePath).size } catch { /* missing file is a 404 */ }
-  if (!draft || size < 0) return void sendJson(res, 404, { error: 'draft file not found' })
+  try { if (filePath) size = statSync(filePath).size } catch { /* missing file is a 404 */ }
+  if (!filePath || size < 0) return void sendJson(res, 404, { error: 'media file not found' })
 
-  const headers = { 'content-type': MIME[extname(draft.filePath).toLowerCase()] ?? 'application/octet-stream', 'accept-ranges': 'bytes', 'cache-control': 'no-store' }
+  const headers = { 'content-type': MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream', 'accept-ranges': 'bytes', 'cache-control': 'no-store' }
   const range = parseRange(req.headers.range, size)
   if (range === null) return void res.writeHead(416, { ...headers, 'content-range': `bytes */${size}` }).end()
   const [status, start, end] = range ? [206, range.start, range.end] : [200, 0, size - 1]
   res.writeHead(status, { ...headers, 'content-length': size === 0 ? 0 : end - start + 1, ...(range && { 'content-range': `bytes ${start}-${end}/${size}` }) })
   if (req.method === 'HEAD' || size === 0) return void res.end()
-  const stream = createReadStream(draft.filePath, { start, end })
+  const stream = createReadStream(filePath, { start, end })
   stream.on('error', () => res.destroy())
   res.on('close', () => stream.destroy())
   stream.pipe(res)
 }
 
-function requireDraft(store: Store, id: string) {
-  const draft = store.getDraft(id)
-  if (!draft) throw new ReviewError('draft not found', 404)
-  return draft
+function requireProject(store: Store, slug: string) {
+  return store.getProject(parseSlug(decodeURIComponent(slug)))
 }
 
-function startExport({ store, media, root, jobs }: Context, draftId: string, revision: number): string {
-  const draft = requireDraft(store, draftId)
-  const edl = store.getEdl(draftId, revision)
-  if (!edl) throw new ReviewError(`edit revision ${revision} not found`, 404)
+async function sourceInfo(media: Media, source: Source): Promise<SourceInfo> {
+  const probe = await media.probe(source.filePath)
+  const analyzable = source.kind === 'video' && probe.hasAudio
+  return { ...source, probe, words: analyzable ? media.transcribe(source.filePath) : null, peaks: analyzable ? media.peaks(source.filePath) : null }
+}
+
+async function sourceLimits(media: Media, sources: readonly Source[]) {
+  return new Map(await Promise.all(sources.map(async (s) => [s.id, { kind: s.kind, durationMs: (await media.probe(s.filePath)).durationMs }] as const)))
+}
+
+// Where a draft's comment sits in the recordings: through the edit it was rendered from, or directly when the draft file is itself a source.
+function markerSource(store: Store, sources: readonly Source[], draft: Draft, atMs: number): { sourceId: string; sourceMs: number } | null {
+  const made = draft.editRevision === null ? undefined : store.getEdit(draft.projectSlug, draft.editRevision)
+  if (made) {
+    const pos = positionAt(made.edit, atMs)
+    const section = made.edit.sections[pos.section]
+    return section ? { sourceId: section.sourceId, sourceMs: pos.sourceMs } : null
+  }
+  const own = sources.find((s) => s.filePath === draft.filePath)
+  return own ? { sourceId: own.id, sourceMs: atMs } : null
+}
+
+// Opens the edit the requested draft was rendered from, else the newest saved edit, else the whole first recording. A project with
+// drafts but no sources (posted before sources existed) adopts the opened draft's file as its first source.
+async function editorPayload({ store, media }: Context, slug: string, version: number | undefined): Promise<EditorPayload> {
+  let project = requireProject(store, slug)
+  const draft = version === undefined ? project.drafts.at(-1) : project.drafts.find((d) => d.version === version)
+  if (version !== undefined && !draft) throw new ReviewError(`no draft v${version}`, 404)
+  if (project.sources.length === 0) {
+    if (!draft) throw new ReviewError('add a source recording first: npm run review -- source <slug> <file>', 404)
+    store.addSource({ slug: project.project.slug, file: draft.filePath })
+    project = requireProject(store, slug)
+  }
+  const sources = await Promise.all(project.sources.map((s) => sourceInfo(media, s)))
+  const latest = store.getEdit(project.project.slug)
+  const made = version !== undefined && draft?.editRevision ? store.getEdit(project.project.slug, draft.editRevision) : undefined
+  const first = sources.find((s) => s.kind === 'video')
+  if (!first) throw new ReviewError('the project has no video source to edit', 422)
+  const own = draft && sources.find((s) => s.filePath === draft.filePath)
+  const fresh: Edit = { sections: [{ sourceId: (own ?? first).id, clips: fullClip((own ?? first).probe.durationMs) }], overlays: [] }
+  const base = made ?? latest ?? { projectSlug: project.project.slug, revision: 0, edit: fresh, createdAt: 0 }
+  const markers = draft ? project.comments.filter((c) => c.draftId === draft.id && c.parentId === null).flatMap((c) => {
+    const start = markerSource(store, project.sources, draft, c.anchor.kind === 'point' ? c.anchor.atMs : c.anchor.startMs)
+    const end = c.anchor.kind === 'range' ? markerSource(store, project.sources, draft, c.anchor.endMs) : null
+    return start ? [{ id: c.id, body: c.body, status: c.status ?? 'open', ...start, endSourceMs: end?.sourceId === start.sourceId ? end.sourceMs : null }] : []
+  }) : []
+  return { sources, base, latestRevision: latest?.revision ?? 0, markers }
+}
+
+function decodePng(dataUrl: unknown): Buffer {
+  const match = typeof dataUrl === 'string' ? /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl) : null
+  if (!match) throw new ReviewError('text overlay images must be PNG data URLs')
+  return Buffer.from(match[1]!, 'base64')
+}
+
+async function startExport({ store, media, root, jobs }: Context, slug: string, revision: number, text: Record<string, unknown>): Promise<string> {
+  const project = requireProject(store, slug)
+  const saved = store.getEdit(project.project.slug, revision)
+  if (!saved) throw new ReviewError(`edit revision ${revision} not found`, 404)
+  const sources = new Map<string, RenderSource>(await Promise.all(project.sources.map(async (s) => [s.id, { filePath: s.filePath, kind: s.kind, probe: await media.probe(s.filePath) }] as const)))
+  const dir = join(root, 'cache', `text-${randomUUID()}`)
+  const textImages = new Map(saved.edit.overlays.filter((o) => o.content.kind === 'text' && text[o.id] !== undefined).map((o) => [o.id, join(dir, `${o.id}.png`)] as const))
+  const plan = exportPlan(saved.edit, sources, textImages)
+  mkdirSync(dir, { recursive: true })
+  for (const [id, path] of textImages) writeFileSync(path, decodePng(text[id]))
   const id = randomUUID()
   jobs.set(id, { status: 'running', progress: 0 })
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
+  const slugName = project.project.slug
   void media.render({
-    file: draft.filePath, clips: edl.clips, outDir: exportDir(draft.projectSlug, root),
-    name: `${draft.projectSlug}-v${draft.version}-r${edl.revision}-${stamp}.mp4`,
+    plan, outDir: exportDir(slugName, root), name: `${slugName}-r${saved.revision}-${stamp}.mp4`,
     onProgress: (progress) => jobs.set(id, { status: 'running', progress }),
   }).then((file) => {
-    const note = `Edited from v${draft.version} (edit r${edl.revision}): ${edl.clips.length} clips, ${(editedDurationMs(edl.clips) / 1000).toFixed(1)}s`
-    const posted = store.postDraft({ slug: draft.projectSlug, file, note })
+    const { sections, overlays } = saved.edit
+    const clips = sections.reduce((n, s) => n + s.clips.length, 0)
+    const note = `Edit r${saved.revision}: ${clips} clips from ${new Set(sections.map((s) => s.sourceId)).size} recordings${overlays.length ? `, ${overlays.length} overlays` : ''}, ${(totalMs(saved.edit) / 1000).toFixed(1)}s`
+    const posted = store.postDraft({ slug: slugName, file, note, editRevision: saved.revision })
     jobs.set(id, { status: 'done', version: posted.draft.version, file })
   }).catch((error: unknown) => jobs.set(id, { status: 'failed', error: error instanceof Error ? error.message : String(error) }))
+    .finally(() => { for (const path of textImages.values()) try { unlinkSync(path) } catch { /* already gone */ } })
   return id
 }
 
-async function route(context: Context, req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+async function route(context: Context, req: IncomingMessage, res: ServerResponse, path: string, query: URLSearchParams): Promise<void> {
   const { store, media } = context
   const method = req.method ?? 'GET'
   let m: RegExpExecArray | null
-  if (method === 'GET' && (m = /^\/api\/drafts\/([^/]+)\/editor$/.exec(path))) {
-    const draft = requireDraft(store, m[1]!)
-    const analysis = await media.analysis(draft.filePath)
-    const edl = store.getEdl(draft.id) ?? { draftId: draft.id, revision: 0, clips: fullClip(analysis.probe.durationMs), createdAt: 0 }
-    return sendJson(res, 200, { ...analysis, edl, cuts: cutsOf(edl.clips, analysis.probe.durationMs) })
+  if (method === 'GET' && (m = /^\/api\/projects\/([^/]+)\/editor$/.exec(path))) {
+    const version = Number(query.get('v'))
+    return sendJson(res, 200, await editorPayload(context, m[1]!, query.has('v') && Number.isInteger(version) ? version : undefined))
   }
-  if (method === 'POST' && (m = /^\/api\/drafts\/([^/]+)\/edl$/.exec(path))) {
-    const draft = requireDraft(store, m[1]!)
-    const clips = parseClips((await readJson(req)).clips, (await media.probe(draft.filePath)).durationMs)
-    return sendJson(res, 201, store.saveEdl(draft.id, clips))
+  if (method === 'POST' && (m = /^\/api\/projects\/([^/]+)\/edits$/.exec(path))) {
+    const project = requireProject(store, m[1]!)
+    const edit = parseEdit((await readJson(req, 1024 * 1024)).edit, await sourceLimits(media, project.sources))
+    return sendJson(res, 201, store.saveEdit(project.project.slug, edit))
   }
-  if (method === 'POST' && (m = /^\/api\/drafts\/([^/]+)\/export$/.exec(path))) {
-    const revision = (await readJson(req)).revision
+  if (method === 'POST' && (m = /^\/api\/projects\/([^/]+)\/sources$/.exec(path))) {
+    const body = await readJson(req)
+    if (typeof body.file !== 'string' || !body.file.startsWith('/')) throw new ReviewError('file must be an absolute path')
+    const source = store.addSource({ slug: requireProject(store, m[1]!).project.slug, file: body.file, label: typeof body.label === 'string' ? body.label : undefined })
+    return sendJson(res, 201, await sourceInfo(media, source))
+  }
+  if (method === 'POST' && (m = /^\/api\/projects\/([^/]+)\/export$/.exec(path))) {
+    const body = await readJson(req, MAX_EXPORT_BYTES)
+    const revision = body.revision
     if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) throw new ReviewError('revision must be a saved edit revision')
-    return sendJson(res, 202, { jobId: startExport(context, m[1]!, revision) })
+    const text = typeof body.text === 'object' && body.text !== null ? body.text as Record<string, unknown> : {}
+    return sendJson(res, 202, { jobId: await startExport(context, m[1]!, revision, text) })
   }
   if (method === 'GET' && (m = /^\/api\/exports\/([^/]+)$/.exec(path))) {
     const job = context.jobs.get(m[1]!)
@@ -138,11 +213,11 @@ async function route(context: Context, req: IncomingMessage, res: ServerResponse
 export function createMiddleware(store: Store, media: Media, root: string) {
   const context: Context = { store, media, root, jobs: new Map() }
   return (req: IncomingMessage, res: ServerResponse, next: Next): void => {
-    const path = (req.url ?? '').split('?')[0] ?? ''
-    const media = /^\/media\/([^/]+)$/.exec(path)
-    if (media && (req.method === 'GET' || req.method === 'HEAD')) return serveMedia(store, media[1]!, req, res)
+    const [path = '', search = ''] = (req.url ?? '').split('?')
+    const media = /^\/media\/(source\/)?([^/]+)$/.exec(path)
+    if (media && (req.method === 'GET' || req.method === 'HEAD')) return serveMedia(media[1] ? store.getSource(media[2]!)?.filePath : store.getDraft(media[2]!)?.filePath, req, res)
     if (!path.startsWith('/api/')) return next()
-    route(context, req, res, path).catch((error: unknown) => {
+    route(context, req, res, path, new URLSearchParams(search)).catch((error: unknown) => {
       const status = error instanceof ReviewError ? error.status : 500
       sendJson(res, status, { error: error instanceof Error ? error.message : 'internal error' })
     })

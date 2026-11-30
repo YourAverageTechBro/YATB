@@ -7,7 +7,7 @@ import {
   ReviewError, anchorStartMs, canTransition, parseAnchor, parseBody, parseSlug,
   type Author, type Comment, type CommentStatus, type Draft, type Project, type ProjectDetail, type ProjectSummary, type ReviewAnchor,
 } from '../shared/domain.ts'
-import type { Clip, EdlRevision } from '../shared/edl.ts'
+import type { Edit, EditRevision, Source, SourceKind } from '../shared/edit.ts'
 
 const SCHEMA = `
 create table if not exists project (
@@ -36,6 +36,22 @@ create table if not exists comment (
   check ((parent_id is null) = (status is not null))
 );
 create index if not exists comment_draft on comment(draft_id);
+create table if not exists source (
+  id text primary key,
+  project_slug text not null references project(slug),
+  file_path text not null,
+  label text not null,
+  kind text not null check (kind in ('video', 'image')),
+  created_at integer not null,
+  unique (project_slug, file_path)
+);
+create table if not exists edit_revision (
+  project_slug text not null references project(slug),
+  revision integer not null,
+  edit text not null,
+  created_at integer not null,
+  primary key (project_slug, revision)
+);
 create table if not exists edl_revision (
   draft_id text not null references draft(id),
   revision integer not null,
@@ -46,13 +62,30 @@ create table if not exists edl_revision (
 `
 
 type Row = Record<string, string | number | null>
+const IMAGE = /\.(png|jpe?g|webp|gif)$/i
+
+export function sourceKind(file: string): SourceKind {
+  return IMAGE.test(file) ? 'image' : 'video'
+}
 
 export function defaultDbPath(): string {
   return process.env.YATB_REVIEW_DB ?? join(homedir(), '.yatb-review', 'review.db')
 }
 
 function toDraft(row: Row): Draft {
-  return { id: String(row.id), projectSlug: String(row.project_slug), version: Number(row.version), filePath: String(row.file_path), note: String(row.note), createdAt: Number(row.created_at) }
+  return { id: String(row.id), projectSlug: String(row.project_slug), version: Number(row.version), filePath: String(row.file_path), note: String(row.note), editRevision: row.edit_revision === null || row.edit_revision === undefined ? null : Number(row.edit_revision), createdAt: Number(row.created_at) }
+}
+
+function toSource(row: Row): Source {
+  return { id: String(row.id), projectSlug: String(row.project_slug), filePath: String(row.file_path), label: String(row.label), kind: row.kind as SourceKind, createdAt: Number(row.created_at) }
+}
+
+function existingFile(file: string, cwd?: string): string {
+  const filePath = resolve(cwd ?? process.cwd(), file)
+  let isFile = false
+  try { isFile = statSync(filePath).isFile() } catch { /* reported below */ }
+  if (!isFile) throw new ReviewError(`${filePath} is not a file`)
+  return filePath
 }
 
 function toComment(row: Row): Comment {
@@ -73,6 +106,7 @@ export function openStore(path: string = defaultDbPath()) {
   const db = new DatabaseSync(path)
   db.exec('pragma journal_mode = wal; pragma busy_timeout = 5000; pragma foreign_keys = on;')
   db.exec(SCHEMA)
+  if (!(db.prepare('pragma table_info(draft)').all() as Row[]).some((c) => c.name === 'edit_revision')) db.exec('alter table draft add column edit_revision integer')
 
   const all = (sql: string, ...params: (string | number)[]): Row[] => db.prepare(sql).all(...params) as Row[]
   const one = (sql: string, ...params: (string | number)[]): Row | undefined => db.prepare(sql).get(...params) as Row | undefined
@@ -95,11 +129,47 @@ export function openStore(path: string = defaultDbPath()) {
     return row && toDraft(row)
   }
 
-  function getEdl(draftId: string, revision?: number): EdlRevision | undefined {
+  function getSource(id: string): Source | undefined {
+    const row = one('select * from source where id = ?', id)
+    return row && toSource(row)
+  }
+
+  function listSources(slug: string): Source[] {
+    return all('select * from source where project_slug = ? order by created_at, rowid', slug).map(toSource)
+  }
+
+  function getEdit(slug: string, revision?: number): EditRevision | undefined {
     const row = revision === undefined
-      ? one('select * from edl_revision where draft_id = ? order by revision desc limit 1', draftId)
-      : one('select * from edl_revision where draft_id = ? and revision = ?', draftId, revision)
-    return row && { draftId, revision: Number(row.revision), clips: JSON.parse(String(row.clips)) as Clip[], createdAt: Number(row.created_at) }
+      ? one('select * from edit_revision where project_slug = ? order by revision desc limit 1', slug)
+      : one('select * from edit_revision where project_slug = ? and revision = ?', slug, revision)
+    return row && { projectSlug: slug, revision: Number(row.revision), edit: JSON.parse(String(row.edit)) as Edit, createdAt: Number(row.created_at) }
+  }
+
+  function ensureProject(slug: string, title?: string): void {
+    db.prepare('insert or ignore into project (slug, title, created_at) values (?, ?, ?)').run(slug, title?.trim() || slug, Date.now())
+  }
+
+  function insertSource(slug: string, filePath: string, label?: string): Source {
+    const existing = one('select * from source where project_slug = ? and file_path = ?', slug, filePath)
+    if (existing) return toSource(existing)
+    const id = randomUUID()
+    const name = label?.trim() || filePath.split('/').at(-1)!.replace(/\.[^.]+$/, '')
+    db.prepare('insert into source (id, project_slug, file_path, label, kind, created_at) values (?, ?, ?, ?, ?, ?)').run(id, slug, filePath, name, sourceKind(filePath), Date.now())
+    return getSource(id)!
+  }
+
+  // Edits made before sources existed were saved per draft, cutting that draft's own file. Each becomes a one-section project edit.
+  if (Number((db.prepare('pragma user_version').get() as Row).user_version) < 1) {
+    transaction(() => {
+      for (const row of all('select e.*, d.project_slug, d.file_path from edl_revision e join draft d on d.id = e.draft_id order by e.created_at')) {
+        const slug = String(row.project_slug)
+        const source = insertSource(slug, String(row.file_path))
+        const edit: Edit = { sections: [{ sourceId: source.id, clips: JSON.parse(String(row.clips)) }], overlays: [] }
+        db.prepare('insert into edit_revision (project_slug, revision, edit, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edit_revision where project_slug = ?')
+          .run(slug, JSON.stringify(edit), Number(row.created_at), slug)
+      }
+      db.exec('pragma user_version = 1')
+    })
   }
 
   function getComment(id: string): Comment {
@@ -147,33 +217,38 @@ export function openStore(path: string = defaultDbPath()) {
   return {
     close: () => db.close(),
     getDraft,
-    getEdl,
+    getSource,
+    listSources,
+    getEdit,
     findComment,
 
-    // Append-only so every edit, undo included, stays recoverable; callers validate clips against the media first.
-    saveEdl(draftId: string, clips: readonly Clip[]): EdlRevision {
+    addSource(input: { slug: string; file: string; label?: string; title?: string; cwd?: string }): Source {
+      const slug = parseSlug(input.slug)
+      const filePath = existingFile(input.file, input.cwd)
+      return transaction(() => { ensureProject(slug, input.title); return insertSource(slug, filePath, input.label) })
+    },
+
+    // Append-only so every edit, undo included, stays recoverable; callers validate the edit against the sources first.
+    saveEdit(slug: string, edit: Edit): EditRevision {
       return transaction(() => {
-        if (!getDraft(draftId)) throw new ReviewError('draft not found', 404)
-        db.prepare('insert into edl_revision (draft_id, revision, clips, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edl_revision where draft_id = ?')
-          .run(draftId, JSON.stringify(clips), Date.now(), draftId)
-        return getEdl(draftId)!
+        if (!one('select 1 from project where slug = ?', slug)) throw new ReviewError('project not found', 404)
+        db.prepare('insert into edit_revision (project_slug, revision, edit, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edit_revision where project_slug = ?')
+          .run(slug, JSON.stringify(edit), Date.now(), slug)
+        return getEdit(slug)!
       })
     },
     setStatus: (id: string, to: CommentStatus) => transaction(() => setStatus(id, to)),
     addComment: (input: Parameters<typeof insertComment>[0]) => transaction(() => insertComment(input)),
 
-    postDraft(input: { slug: string; file: string; title?: string; note?: string; cwd?: string }): { project: Project; draft: Draft } {
+    postDraft(input: { slug: string; file: string; title?: string; note?: string; cwd?: string; editRevision?: number }): { project: Project; draft: Draft } {
       const slug = parseSlug(input.slug)
-      const filePath = resolve(input.cwd ?? process.cwd(), input.file)
-      let isFile = false
-      try { isFile = statSync(filePath).isFile() } catch { /* reported below */ }
-      if (!isFile) throw new ReviewError(`${filePath} is not a file`)
+      const filePath = existingFile(input.file, input.cwd)
       return transaction(() => {
         const now = Date.now()
-        db.prepare('insert or ignore into project (slug, title, created_at) values (?, ?, ?)').run(slug, input.title?.trim() || slug, now)
+        ensureProject(slug, input.title)
         const id = randomUUID()
-        db.prepare('insert into draft (id, project_slug, version, file_path, note, created_at) select ?, ?, coalesce(max(version), 0) + 1, ?, ?, ? from draft where project_slug = ?')
-          .run(id, slug, filePath, input.note?.trim() ?? '', now, slug)
+        db.prepare('insert into draft (id, project_slug, version, file_path, note, edit_revision, created_at) select ?, ?, coalesce(max(version), 0) + 1, ?, ?, ?, ? from draft where project_slug = ?')
+          .run(id, slug, filePath, input.note?.trim() ?? '', input.editRevision ?? null, now, slug)
         const project = one('select * from project where slug = ?', slug)!
         return { project: { slug, title: String(project.title), createdAt: Number(project.created_at) }, draft: getDraft(id)! }
       })
@@ -198,6 +273,7 @@ export function openStore(path: string = defaultDbPath()) {
         project: { slug, title: String(project.title), createdAt: Number(project.created_at) },
         drafts: all('select * from draft where project_slug = ? order by version', slug).map(toDraft),
         comments: all('select c.* from comment c join draft d on d.id = c.draft_id where d.project_slug = ? order by c.anchor_start_ms, c.created_at', slug).map(toComment),
+        sources: listSources(slug),
       }
     },
 

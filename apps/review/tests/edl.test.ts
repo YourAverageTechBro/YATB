@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cut, cutsOf, editedDurationMs, removeClip, split, editedToSource, fullClip, isKept, layout, normalize, parseClips, playableSource, restore,
+  cut, cutsOf, editedDurationMs, removeClip, split, editedToSource, fullClip, isKept, layout, normalize, playableSource, restore,
   sourceToEdited, textIn, tokensOf, trim, wordIndexAt, wordSpan, type Word,
 } from '../shared/edl.ts'
 
@@ -119,12 +119,6 @@ describe('validation', () => {
     expect(normalize([{ startMs: 5000, endMs: 12_000 }, { startMs: -10, endMs: 10 }, { startMs: 0, endMs: 3000 }, { startMs: 2500, endMs: 4000 }], D))
       .toEqual([{ startMs: 0, endMs: 4000 }, { startMs: 5000, endMs: D }])
     expect(normalize([{ startMs: 100, endMs: 120 }], D)).toEqual([])
-  })
-
-  it('rejects malformed or empty edits', () => {
-    expect(() => parseClips('x', D)).toThrow(/array/)
-    expect(() => parseClips([{ startMs: 5, endMs: 1 }], D)).toThrow(/startMs < endMs/)
-    expect(() => parseClips([{ startMs: D + 1, endMs: D + 2 }], D)).toThrow(/at least one clip/)
   })
 })
 

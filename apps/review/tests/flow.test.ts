@@ -1,6 +1,7 @@
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { runCli } from '../server/cli.ts'
 import { createMedia } from '../server/media.ts'
@@ -67,18 +68,41 @@ describe('review loop', () => {
     expect(() => store.findComment('-')).toThrow()
   })
 
-  it('edl reports the latest saved edit for agents, falling back to the uncut draft', () => {
-    cli('post', 'demo', 'cut.mp4')
-    const draft = store.getProject('demo').drafts[0]!
-    expect(JSON.parse(cli('edl', 'demo'))).toMatchObject({ version: 1, revision: 0, clips: [] })
-    store.saveEdl(draft.id, [{ startMs: 0, endMs: 1000 }])
-    store.saveEdl(draft.id, [{ startMs: 0, endMs: 1000 }, { startMs: 2000, endMs: 5000 }])
-    cli('post', 'demo', 'cut.mp4')
+  it('edl reports the latest saved edit across recordings, and which draft each edit became', () => {
+    writeFileSync(join(dir, 'cta.mp4'), 'cta')
+    expect(cli('source', 'demo', 'cut.mp4', '--label', 'Main take')).toContain('/#/p/demo/edit')
+    cli('source', 'demo', 'cta.mp4')
+    const [main, cta] = store.getProject('demo').sources
+    expect([main!.label, cta!.label, cta!.kind]).toEqual(['Main take', 'cta', 'video'])
+    expect(store.addSource({ slug: 'demo', file: 'cut.mp4', cwd: dir }).id).toBe(main!.id)
+
+    const saved = store.saveEdit('demo', { sections: [{ sourceId: main!.id, clips: [{ startMs: 0, endMs: 1000 }, { startMs: 2000, endMs: 5000 }] }, { sourceId: cta!.id, clips: [{ startMs: 0, endMs: 500 }] }], overlays: [] })
+    store.postDraft({ slug: 'demo', file: 'cut.mp4', cwd: dir, editRevision: saved.revision })
     const edl = JSON.parse(cli('edl', 'demo'))
-    expect(edl).toMatchObject({ version: 1, revision: 2, editedDurationMs: 4000 })
-    expect(edl.clips).toEqual([{ sourceStartMs: 0, sourceEndMs: 1000, editedStartMs: 0 }, { sourceStartMs: 2000, sourceEndMs: 5000, editedStartMs: 1000 }])
-    expect(JSON.parse(cli('edl', 'demo', '--version', '2'))).toMatchObject({ version: 2, revision: 0 })
+    expect(edl).toMatchObject({ revision: 1, renderedAs: [1], editedDurationMs: 4500 })
+    expect(edl.sections.map((s: { label: string; editedStartMs: number }) => [s.label, s.editedStartMs])).toEqual([['Main take', 0], ['cta', 4000]])
+    expect(edl.sections[0].clips).toEqual([{ sourceStartMs: 0, sourceEndMs: 1000, editedStartMs: 0 }, { sourceStartMs: 2000, sourceEndMs: 5000, editedStartMs: 1000 }])
+    expect(JSON.parse(cli('edl', 'demo', '--version', '1'))).toMatchObject({ revision: 1 })
+    cli('post', 'demo', 'cut.mp4')
+    expect(() => cli('edl', 'demo', '--version', '2')).toThrow(/not made in the editor/)
     expect(() => cli('edl', 'demo', '--version', '9')).toThrow(/no v9/)
+  })
+
+  it('turns edits saved per draft before sources existed into project edits over that draft file', () => {
+    cli('post', 'old', 'cut.mp4')
+    const draft = store.getProject('old').drafts[0]!
+    store.close()
+    const raw = new DatabaseSync(join(dir, 'review.db'))
+    raw.prepare('insert into edl_revision (draft_id, revision, clips, created_at) values (?, 1, ?, 1)').run(draft.id, JSON.stringify([{ startMs: 0, endMs: 900 }]))
+    raw.exec('pragma user_version = 0')
+    raw.close()
+    store = openStore(join(dir, 'review.db'))
+    const [source] = store.getProject('old').sources
+    expect(source!.filePath).toBe(join(dir, 'cut.mp4'))
+    expect(store.getEdit('old')!.edit).toEqual({ sections: [{ sourceId: source!.id, clips: [{ startMs: 0, endMs: 900 }] }], overlays: [] })
+    store.close()
+    store = openStore(join(dir, 'review.db'))
+    expect(store.getEdit('old')!.revision).toBe(1)
   })
 
   it('deleting a root removes its replies', () => {

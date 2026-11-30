@@ -62,9 +62,14 @@ npm run review -- post my-video ~/Videos/edits/my-video/cut-v1.mp4 --note "first
 npm run review -- feedback my-video          # open threads; add --all or --json
 npm run review -- reply <id-prefix> "Trimmed the pause"   # marks the thread addressed
 npm run review -- list
+npm run review -- source my-video ~/Desktop/take.MP4 --label "Main take"   # a raw recording to edit
+npm run review -- edl my-video               # Thomas's edit as JSON
 ```
 
-Thomas resolves or reopens addressed threads in the browser. The CLI runs on plain
+Thomas resolves or reopens addressed threads in the browser. The editor
+(`Edit vN`, or `Open editor` on a project with recordings) always works on the
+original recordings: script sections of kept clips plus text, image, and video
+overlays. Export renders the edit and posts it as the next draft. The CLI runs on plain
 Node 22.18+ and prints a Node SQLite experimental warning.
 
 ## Check a change

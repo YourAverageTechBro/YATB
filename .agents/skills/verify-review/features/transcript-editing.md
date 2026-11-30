@@ -1,6 +1,6 @@
 # Transcript editing
 
-The transcript on the left is the edit surface. Cutting words removes their source span, including the pause after the last word. Cuts are non-destructive and can be restored.
+The transcript on the left is the edit surface. It always shows the full transcript of every recording in the script, one section per recording, with cut words struck through. Cutting words removes their source span, including the pause after the last word. Cuts are non-destructive and can be restored.
 
 ## Sub-features
 
@@ -8,18 +8,20 @@ The transcript on the left is the edit surface. Cutting words removes their sour
 - `pause-tokens` shows gaps of 0.7 s or more as `⏸ 1.2s` tokens that cut like words.
 - `select` works by drag, double-click (one word), and Shift-click (extend).
 - `cut` is ⌫ or Delete, and `restore` is R, applied to the selection.
-- `undo-redo` is ⌘Z and ⇧⌘Z. Each step is saved as a new EDL revision.
+- `undo-redo` is ⌘Z and ⇧⌘Z. Each step is saved as a new project edit revision.
+- `sections` heads each recording with its kept time and Move up, Move down, and Remove buttons. A selection never spans two sections.
 - `collapse` toggles `Collapse cuts` / `Show cuts`, which turns runs of cut tokens into `N cut words` pills. Clicking a pill selects that run.
 - `seek` jumps the preview to a word on click. The playing word carries `data-current`.
 
 ## How to get to it (user POV)
 
-- On the review page, click `Edit vN`.
+- On the review page, click `Edit vN`, or `Open editor` on a project that has recordings but no drafts yet.
 - Wait for the spinner "Transcribing with whisper…" to clear. A 5-minute file takes about 10 s on Apple silicon.
 
 ## Driving it with drive-editor.mjs
 
-- It drags across spoken tokens 10 to 14, presses Backspace, and asserts `data-cut` on both ends, `Saved r1`, and two clips in the saved EDL.
+- Tokens are `.ed-transcript [data-s="<section>"][data-i="<index>"]`.
+- It drags across spoken tokens 10 to 14 of section 0, presses Backspace, and asserts `data-cut` on both ends, `Saved r1`, and two clips in the main section.
 - It double-clicks token 25 and presses Delete, then ⌘Z and ⇧⌘Z, asserting revisions r2 to r4.
 - It drags over two of the cut words and presses R, asserting only those are restored (r5).
 

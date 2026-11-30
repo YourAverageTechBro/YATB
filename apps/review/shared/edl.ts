@@ -1,16 +1,12 @@
-import { ReviewError } from './domain.ts'
-
-// All times are milliseconds in the source draft. Clips are sorted and never overlap; touching clips are a blade split.
+// All times are milliseconds in one source recording. Clips are sorted and never overlap; touching clips are a blade split.
 export type Span = Readonly<{ startMs: number; endMs: number }>
 export type Clip = Span
 export type Word = Span & Readonly<{ text: string }>
 export type Edge = 'start' | 'end'
-export type Probe = Readonly<{ durationMs: number; fpsNum: number; fpsDen: number; hasAudio: boolean }>
+export type Probe = Readonly<{ durationMs: number; fpsNum: number; fpsDen: number; hasAudio: boolean; width: number; height: number }>
 export type Peaks = Readonly<{ perSecond: number; values: readonly number[] }>
 export type Job<T> = Readonly<{ status: 'pending' } | { status: 'ready'; value: T } | { status: 'failed'; error: string }>
-export type Analysis = Readonly<{ probe: Probe; words: Job<Word[]>; peaks: Job<Peaks> }>
 export type ExportJob = Readonly<{ status: 'running'; progress: number } | { status: 'done'; version: number; file: string } | { status: 'failed'; error: string }>
-export type EdlRevision = Readonly<{ draftId: string; revision: number; clips: readonly Clip[]; createdAt: number }>
 
 // Shorter than one frame at 30 fps, which neither playback nor export can show.
 export const MIN_CLIP_MS = 34
@@ -168,20 +164,6 @@ export function cutsOf(clips: readonly Clip[], durationMs: number): Span[] {
 
 export function textIn(words: readonly Word[], span: Span): string {
   return words.filter((w) => midpoint(w) >= span.startMs && midpoint(w) < span.endMs).map((w) => w.text).join(' ')
-}
-
-export function parseClips(input: unknown, durationMs: number): Clip[] {
-  if (!Array.isArray(input) || input.length > 5000) throw new ReviewError('clips must be an array of at most 5000 {startMs, endMs}')
-  const clips = input.map((value) => {
-    const c = (value ?? {}) as Record<string, unknown>
-    if (typeof c.startMs !== 'number' || typeof c.endMs !== 'number' || !Number.isFinite(c.startMs) || !Number.isFinite(c.endMs) || c.endMs <= c.startMs) {
-      throw new ReviewError('each clip needs finite startMs < endMs')
-    }
-    return { startMs: c.startMs, endMs: c.endMs }
-  })
-  const normalized = normalize(clips, durationMs)
-  if (normalized.length === 0) throw new ReviewError('an edit must keep at least one clip')
-  return normalized
 }
 
 // Transcript tokens: the words plus every pause long enough to be worth cutting, so dead air is selectable like text.

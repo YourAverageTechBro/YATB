@@ -1,3 +1,5 @@
+import type { Source } from './edit.ts'
+
 export type ReviewAnchor =
   | Readonly<{ kind: 'point'; atMs: number }>
   | Readonly<{ kind: 'range'; startMs: number; endMs: number }>
@@ -29,7 +31,8 @@ export class ReviewError extends Error {
 }
 
 export type Project = Readonly<{ slug: string; title: string; createdAt: number }>
-export type Draft = Readonly<{ id: string; projectSlug: string; version: number; filePath: string; note: string; createdAt: number }>
+// editRevision is the saved edit a draft was rendered from; null for drafts posted from outside the editor.
+export type Draft = Readonly<{ id: string; projectSlug: string; version: number; filePath: string; note: string; editRevision: number | null; createdAt: number }>
 export type ProjectSummary = Readonly<{
   slug: string
   title: string
@@ -52,7 +55,7 @@ export type Reply = CommentBase & Readonly<{ parentId: string; status: null }>
 export type Comment = RootComment | Reply
 export type Thread = Readonly<{ root: RootComment; replies: readonly Reply[] }>
 
-export type ProjectDetail = Readonly<{ project: Project; drafts: readonly Draft[]; comments: readonly Comment[] }>
+export type ProjectDetail = Readonly<{ project: Project; drafts: readonly Draft[]; comments: readonly Comment[]; sources: readonly Source[] }>
 
 export const MAX_BODY_LENGTH = 4000
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
