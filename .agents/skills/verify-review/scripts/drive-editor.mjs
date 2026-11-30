@@ -250,12 +250,23 @@ try {
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: 'Fit timeline' }).click()
   await page.waitForTimeout(400)
-  // Park the playhead a second into the title, so the logo overlaps it and both overlay rows show.
-  await page.locator('.ed-timeline-inner').click({ position: { x: 16 + ((moved.atMs + 1000) / total(await edit())) * ((await page.locator('.ed-timeline-scroll').boundingBox()).width - 32), y: 130 } })
+  // Park the playhead two seconds into the three-second title, so the logo overlaps it and both overlay rows show.
+  // Zoom in so the spot sits on a clip body, clear of the trim handles at the clip boundary under the title.
+  const parkMs = moved.atMs + 2000
+  for (let i = 0; i < 6; i++) await page.getByRole('button', { name: 'Zoom in' }).click()
+  await page.waitForTimeout(400)
+  const inner = await page.locator('.ed-timeline-inner').boundingBox()
+  const scroller = await page.locator('.ed-timeline-scroll').boundingBox()
+  const pxPerMs = (inner.width - 32) / total(await edit())
+  await page.evaluate((left) => { document.querySelector('.ed-timeline-scroll').scrollLeft = left }, 16 + parkMs * pxPerMs - scroller.width / 2)
+  await page.waitForTimeout(300)
+  const spot = { x: scroller.x + scroller.width / 2, y: inner.y + 130 }
+  assert(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.classList.contains('ed-clip'), spot), 'the playhead spot is on a clip body')
+  await page.mouse.click(spot.x, spot.y)
   await saved(() => addMenu('overlay', 'Logo'))
   e = await edit()
   const logoOverlay = e.overlays.find((o) => o.content.kind === 'media')
-  assert(logoOverlay && e.overlays.length === 2 && Math.abs(logoOverlay.atMs - moved.atMs - 1000) < 500, 'an imported image is added as an overlay at the playhead')
+  assert(logoOverlay && e.overlays.length === 2 && Math.abs(logoOverlay.atMs - parkMs) < 500, 'an imported image is added as an overlay at the playhead')
   const bars = await page.$$eval('.ed-overlay-bar', (els) => els.map((el) => el.getBoundingClientRect()).map((r) => ({ left: r.left, right: r.right, top: r.top })))
   const overlapping = bars[0].left < bars[1].right && bars[1].left < bars[0].right
   assert(bars.length === 2 && (!overlapping || bars[0].top !== bars[1].top), 'both overlays show on the timeline, on separate rows where they overlap in time')

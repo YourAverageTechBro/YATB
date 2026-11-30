@@ -5,7 +5,9 @@ A project keeps its original recordings as sources. An edit is always made of th
 ## Sub-features
 
 - `sources` are added with `npm run review -- source <slug> <file> [--label]`, or in the editor with `Add → Import media from a file path…`. Files are read in place and never changed. Adding the same path twice returns the existing source.
-- `adopt-draft` covers a project posted before sources existed. Opening its editor adopts the opened draft's file as the first source. Edits saved per draft are migrated once into project edits over that file.
+- `import-check` runs ffprobe before a file becomes a source, from the CLI or the editor. A file with no video or image stream (text, audio-only, corrupt) is refused with a readable error and adds nothing.
+- `missing` probes each source on its own. If a recording's file is moved or deleted later, the editor still opens, shows a "Can't read <label>" banner, and leaves out that recording's sections and overlays.
+- `adopt-draft` covers a project posted before sources existed. Opening its editor adopts the opened draft's file as the first source. Edits saved per draft become project edits over that file. This runs on every open, inside the write lock, and `edl_migrated` records each row it has handled, so it never duplicates and still picks up edits an older server saves later. Rows whose file is gone are skipped.
 - `add-to-script` is `Add → <recording>` under "Add to the script". It inserts the whole recording after the section under the playhead, moves the playhead there, and scrolls its transcript into view.
 - `sections` reorder with the Move up and Move down buttons and leave with Remove. Deleting a section's last clip removes the section.
 - `text-overlay` is `Add → Text`. It is edited in the `Overlay text` box under the preview, which saves on blur.

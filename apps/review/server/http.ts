@@ -5,13 +5,15 @@ import { extname, join } from 'node:path'
 import { ReviewError, parseSlug, parseStatus, type Draft } from '../shared/domain.ts'
 import { parseEdit, positionAt, totalMs, type Edit, type EditRevision, type Source } from '../shared/edit.ts'
 import { fullClip, type ExportJob, type Job, type Peaks, type Probe, type Word } from '../shared/edl.ts'
-import { exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
+import { assertMedia, exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
 import type { Store } from './store.ts'
 
 export type SourceInfo = Source & Readonly<{ probe: Probe; words: Job<Word[]> | null; peaks: Job<Peaks> | null }>
 // A comment pinned to the recording moment it was left on, so the editor can place it wherever that moment now plays.
 export type EditorMarker = Readonly<{ id: string; body: string; status: string; sourceId: string; sourceMs: number; endSourceMs: number | null }>
-export type EditorPayload = Readonly<{ sources: readonly SourceInfo[]; base: EditRevision; latestRevision: number; markers: readonly EditorMarker[] }>
+export type MissingSource = Readonly<{ id: string; label: string; filePath: string; error: string }>
+// `missing` lists recordings that can no longer be read; the base edit leaves out the sections and overlays that used them.
+export type EditorPayload = Readonly<{ sources: readonly SourceInfo[]; missing: readonly MissingSource[]; base: EditRevision; latestRevision: number; markers: readonly EditorMarker[] }>
 
 type Context = Readonly<{ store: Store; media: Media; root: string; jobs: Map<string, ExportJob> }>
 
@@ -86,8 +88,26 @@ async function sourceInfo(media: Media, source: Source): Promise<SourceInfo> {
   return { ...source, probe, words: analyzable ? media.transcribe(source.filePath) : null, peaks: analyzable ? media.peaks(source.filePath) : null }
 }
 
+// Each source is probed on its own, so a moved or deleted file only drops that recording instead of failing the project.
+async function readSources(media: Media, sources: readonly Source[]): Promise<{ readable: SourceInfo[]; missing: MissingSource[] }> {
+  const results = await Promise.all(sources.map(async (s) => {
+    try { return { ok: true as const, info: await sourceInfo(media, s) } } catch (error) {
+      return { ok: false as const, missing: { id: s.id, label: s.label, filePath: s.filePath, error: error instanceof Error ? error.message : String(error) } }
+    }
+  }))
+  return { readable: results.flatMap((r) => (r.ok ? [r.info] : [])), missing: results.flatMap((r) => (r.ok ? [] : [r.missing])) }
+}
+
 async function sourceLimits(media: Media, sources: readonly Source[]) {
-  return new Map(await Promise.all(sources.map(async (s) => [s.id, { kind: s.kind, durationMs: (await media.probe(s.filePath)).durationMs }] as const)))
+  const { readable } = await readSources(media, sources)
+  return new Map(readable.map((s) => [s.id, { kind: s.kind, durationMs: s.probe.durationMs }] as const))
+}
+
+function withoutMissing(edit: Edit, readable: ReadonlySet<string>): Edit {
+  return {
+    sections: edit.sections.filter((s) => readable.has(s.sourceId)),
+    overlays: edit.overlays.filter((o) => o.content.kind === 'text' || readable.has(o.content.sourceId)),
+  }
 }
 
 // Where a draft's comment sits in the recordings: through the edit it was rendered from, or directly when the draft file is itself a source.
@@ -110,23 +130,27 @@ async function editorPayload({ store, media }: Context, slug: string, version: n
   if (version !== undefined && !draft) throw new ReviewError(`no draft v${version}`, 404)
   if (project.sources.length === 0) {
     if (!draft) throw new ReviewError('add a source recording first: npm run review -- source <slug> <file>', 404)
+    assertMedia(draft.filePath)
     store.addSource({ slug: project.project.slug, file: draft.filePath })
     project = requireProject(store, slug)
   }
-  const sources = await Promise.all(project.sources.map((s) => sourceInfo(media, s)))
+  const { readable: sources, missing } = await readSources(media, project.sources)
+  const ids = new Set(sources.map((s) => s.id))
   const latest = store.getEdit(project.project.slug)
   const made = version !== undefined && draft?.editRevision ? store.getEdit(project.project.slug, draft.editRevision) : undefined
   const first = sources.find((s) => s.kind === 'video')
   if (!first) throw new ReviewError('the project has no video source to edit', 422)
   const own = draft && sources.find((s) => s.filePath === draft.filePath)
   const fresh: Edit = { sections: [{ sourceId: (own ?? first).id, clips: fullClip((own ?? first).probe.durationMs) }], overlays: [] }
-  const base = made ?? latest ?? { projectSlug: project.project.slug, revision: 0, edit: fresh, createdAt: 0 }
+  const saved = made ?? latest
+  const kept = saved && withoutMissing(saved.edit, ids)
+  const base = saved && kept && kept.sections.length > 0 ? { ...saved, edit: kept } : { projectSlug: project.project.slug, revision: 0, edit: fresh, createdAt: 0 }
   const markers = draft ? project.comments.filter((c) => c.draftId === draft.id && c.parentId === null).flatMap((c) => {
     const start = markerSource(store, project.sources, draft, c.anchor.kind === 'point' ? c.anchor.atMs : c.anchor.startMs)
     const end = c.anchor.kind === 'range' ? markerSource(store, project.sources, draft, c.anchor.endMs) : null
     return start ? [{ id: c.id, body: c.body, status: c.status ?? 'open', ...start, endSourceMs: end?.sourceId === start.sourceId ? end.sourceMs : null }] : []
   }) : []
-  return { sources, base, latestRevision: latest?.revision ?? 0, markers }
+  return { sources, missing, base, latestRevision: latest?.revision ?? 0, markers }
 }
 
 function decodePng(dataUrl: unknown): Buffer {
@@ -139,7 +163,8 @@ async function startExport({ store, media, root, jobs }: Context, slug: string, 
   const project = requireProject(store, slug)
   const saved = store.getEdit(project.project.slug, revision)
   if (!saved) throw new ReviewError(`edit revision ${revision} not found`, 404)
-  const sources = new Map<string, RenderSource>(await Promise.all(project.sources.map(async (s) => [s.id, { filePath: s.filePath, kind: s.kind, probe: await media.probe(s.filePath) }] as const)))
+  const { readable } = await readSources(media, project.sources)
+  const sources = new Map<string, RenderSource>(readable.map((s) => [s.id, { filePath: s.filePath, kind: s.kind, probe: s.probe }]))
   const dir = join(root, 'cache', `text-${randomUUID()}`)
   const textImages = new Map(saved.edit.overlays.filter((o) => o.content.kind === 'text' && text[o.id] !== undefined).map((o) => [o.id, join(dir, `${o.id}.png`)] as const))
   const plan = exportPlan(saved.edit, sources, textImages)
@@ -150,7 +175,7 @@ async function startExport({ store, media, root, jobs }: Context, slug: string, 
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
   const slugName = project.project.slug
   void media.render({
-    plan, outDir: exportDir(slugName, root), name: `${slugName}-r${saved.revision}-${stamp}.mp4`,
+    plan, outDir: exportDir(slugName, root), name: `${slugName}-r${saved.revision}-${stamp}-${id.slice(0, 4)}.mp4`,
     onProgress: (progress) => jobs.set(id, { status: 'running', progress }),
   }).then((file) => {
     const { sections, overlays } = saved.edit
@@ -179,7 +204,10 @@ async function route(context: Context, req: IncomingMessage, res: ServerResponse
   if (method === 'POST' && (m = /^\/api\/projects\/([^/]+)\/sources$/.exec(path))) {
     const body = await readJson(req)
     if (typeof body.file !== 'string' || !body.file.startsWith('/')) throw new ReviewError('file must be an absolute path')
-    const source = store.addSource({ slug: requireProject(store, m[1]!).project.slug, file: body.file, label: typeof body.label === 'string' ? body.label : undefined })
+    const slug = requireProject(store, m[1]!).project.slug
+    try { statSync(body.file) } catch { throw new ReviewError(`${body.file} is not a file`) }
+    assertMedia(body.file)
+    const source = store.addSource({ slug, file: body.file, label: typeof body.label === 'string' ? body.label : undefined })
     return sendJson(res, 201, await sourceInfo(media, source))
   }
   if (method === 'POST' && (m = /^\/api\/projects\/([^/]+)\/export$/.exec(path))) {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -51,6 +51,9 @@ create table if not exists edit_revision (
   edit text not null,
   created_at integer not null,
   primary key (project_slug, revision)
+);
+create table if not exists edl_migrated (
+  draft_id text not null, revision integer not null, primary key (draft_id, revision)
 );
 create table if not exists edl_revision (
   draft_id text not null references draft(id),
@@ -158,19 +161,22 @@ export function openStore(path: string = defaultDbPath()) {
     return getSource(id)!
   }
 
-  // Edits made before sources existed were saved per draft, cutting that draft's own file. Each becomes a one-section project edit.
-  if (Number((db.prepare('pragma user_version').get() as Row).user_version) < 1) {
-    transaction(() => {
-      for (const row of all('select e.*, d.project_slug, d.file_path from edl_revision e join draft d on d.id = e.draft_id order by e.created_at')) {
-        const slug = String(row.project_slug)
-        const source = insertSource(slug, String(row.file_path))
-        const edit: Edit = { sections: [{ sourceId: source.id, clips: JSON.parse(String(row.clips)) }], overlays: [] }
-        db.prepare('insert into edit_revision (project_slug, revision, edit, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edit_revision where project_slug = ?')
-          .run(slug, JSON.stringify(edit), Number(row.created_at), slug)
-      }
-      db.exec('pragma user_version = 1')
-    })
-  }
+  // Edits made before sources existed were saved per draft, cutting that draft's own file. Each becomes a one-section project
+  // edit. It runs on every open, inside the write lock, so a second process or an older server still writing edl_revision
+  // never duplicates or loses a row. Rows whose file is gone are marked done without a source.
+  transaction(() => {
+    const rows = all(`select e.*, d.project_slug, d.file_path from edl_revision e join draft d on d.id = e.draft_id
+      where not exists (select 1 from edl_migrated m where m.draft_id = e.draft_id and m.revision = e.revision) order by e.created_at`)
+    for (const row of rows) {
+      db.prepare('insert into edl_migrated (draft_id, revision) values (?, ?)').run(String(row.draft_id), Number(row.revision))
+      if (!existsSync(String(row.file_path))) continue
+      const slug = String(row.project_slug)
+      const source = insertSource(slug, String(row.file_path))
+      const edit: Edit = { sections: [{ sourceId: source.id, clips: JSON.parse(String(row.clips)) }], overlays: [] }
+      db.prepare('insert into edit_revision (project_slug, revision, edit, created_at) select ?, coalesce(max(revision), 0) + 1, ?, ? from edit_revision where project_slug = ?')
+        .run(slug, JSON.stringify(edit), Number(row.created_at), slug)
+    }
+  })
 
   function getComment(id: string): Comment {
     const row = one('select * from comment where id = ?', id)

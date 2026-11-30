@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -21,6 +21,13 @@ const CROSSFADE_S = 0.012
 export function cacheKey(file: string): string {
   const { size, mtimeMs } = statSync(file)
   return createHash('sha1').update(`${file}\0${size}\0${mtimeMs}`).digest('hex').slice(0, 16)
+}
+
+// Refuses a file ffprobe cannot read as video or an image before it becomes a source, so one bad import cannot break a project.
+export function assertMedia(file: string): void {
+  let streams = ''
+  try { streams = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', file], { encoding: 'utf8' }) } catch { /* reported below */ }
+  if (!streams.split('\n').includes('video')) throw new ReviewError(`${file} is not a video or image ffprobe can read`, 422)
 }
 
 export function whisperModel(): string | undefined {

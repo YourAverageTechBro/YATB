@@ -41,6 +41,8 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
   const [revision, setRevision] = useState(0)
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'failed'>('saved')
   const saving = useRef<Promise<unknown>>(Promise.resolve())
+  // The edit last confirmed by the server, so export renders exactly what is on screen.
+  const lastSaved = useRef<{ json: string; revision: number } | null>(null)
   const [pos, setPos] = useState<Pos>({ section: 0, sourceMs: 0 })
   const [playing, setPlaying] = useState(false)
   const [selection, setSelection] = useState<Selection | null>(null)
@@ -72,6 +74,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
         setTitle(project.project.title)
         setHistory((h) => h ?? { past: [], present: next.base.edit, future: [] })
         setRevision((r) => r || next.base.revision)
+        if (next.base.revision > 0) lastSaved.current ??= { json: JSON.stringify(next.base.edit), revision: next.base.revision }
         if (next.sources.some(pending)) timer = setTimeout(load, 1500)
       } catch (reason) {
         if (!stopped) setLoadError(reason instanceof Error ? reason.message : 'Could not load the editor.')
@@ -81,9 +84,15 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
     return () => { stopped = true; clearTimeout(timer) }
   }, [slug, version, reload])
 
+  // Word selections are indices into one section, so they mean nothing once the section list changes.
+  const dropStaleSelection = (from: Edit, to: Edit) => {
+    if (from.sections.map((s) => s.sourceId).join() !== to.sections.map((s) => s.sourceId).join()) setSelection(null)
+  }
+
   const save = useCallback((next: Edit) => {
     setSaveState('saving')
     saving.current = saving.current.then(() => api.saveEdit(slug, next)).then((saved) => {
+      lastSaved.current = { json: JSON.stringify(next), revision: saved.revision }
       setRevision(saved.revision)
       setSaveState('saved')
     }, () => setSaveState('failed'))
@@ -98,6 +107,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
     const updated = { past: [...h.past, h.present], present: next, future: [] }
     historyRef.current = updated
     setHistory(updated)
+    dropStaleSelection(h.present, next)
     save(next)
   }, [save])
 
@@ -111,6 +121,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
       : { past: [...h.past, h.present], present: target, future: h.future.slice(1) }
     historyRef.current = updated
     setHistory(updated)
+    dropStaleSelection(h.present, target)
     save(target)
   }, [save])
 
@@ -291,8 +302,11 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
     setExportState({ phase: 'running', progress: 0 })
     try {
       await saving.current
-      let saved = revision
-      if (saved === 0) saved = (await api.saveEdit(slug, edit)).revision
+      const json = JSON.stringify(edit)
+      const saved = lastSaved.current?.json === json ? lastSaved.current.revision : (await api.saveEdit(slug, edit)).revision
+      lastSaved.current = { json, revision: saved }
+      setRevision(saved)
+      setSaveState('saved')
       const width = outputFrame(edit, sources).width
       const text = Object.fromEntries(edit.overlays.flatMap((o) => { const url = overlayImage(o, width); return url ? [[o.id, url]] : [] }))
       const { jobId } = await api.startExport(slug, saved, text)
@@ -337,6 +351,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
     </header>
     {exportState.phase === 'failed' && <p role="alert" className="review-error ed-banner">{exportState.error}</p>}
     {loadError && <p role="alert" className="review-error ed-banner">{loadError}</p>}
+    {data?.missing.map((m) => <p key={m.id} role="alert" className="review-error ed-banner">Can't read {m.label} ({m.filePath}). Its sections and overlays are left out until the file is back.</p>)}
     <div className="ed-main">
       <section className="ed-left" aria-label="Transcript editor">
         <div className="ed-selection-bar" data-active={selection !== null || undefined}>
@@ -357,7 +372,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
           onPos={onPos} onPlaying={setPlaying} onSelectOverlay={selectOverlay} onOverlayBox={onOverlayBox} />}
         {overlay && <div className="ed-inspector" aria-label="Overlay">
           {overlay.content.kind === 'text'
-            ? <Textarea aria-label="Overlay text" key={overlay.id} defaultValue={overlay.content.text} rows={2}
+            ? <Textarea aria-label="Overlay text" key={`${overlay.id}:${overlay.content.text}`} defaultValue={overlay.content.text} rows={2}
               onBlur={(event) => { const text = event.currentTarget.value.trim(); if (text) setOverlay(overlay.id, (o) => ({ ...o, content: { kind: 'text', text } })) }} />
             : <span>{labels.get(overlay.content.sourceId)}</span>}
           <span className="review-muted">{formatTimestamp(overlay.atMs)}–{formatTimestamp(overlay.atMs + overlay.durationMs)} · drag on the video to move, corner to resize</span>

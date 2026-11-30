@@ -1,4 +1,5 @@
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -69,7 +70,7 @@ describe('review loop', () => {
   })
 
   it('edl reports the latest saved edit across recordings, and which draft each edit became', () => {
-    writeFileSync(join(dir, 'cta.mp4'), 'cta')
+    for (const name of ['cut.mp4', 'cta.mp4']) execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=d=1:s=64x64', join(dir, name)])
     expect(cli('source', 'demo', 'cut.mp4', '--label', 'Main take')).toContain('/#/p/demo/edit')
     cli('source', 'demo', 'cta.mp4')
     const [main, cta] = store.getProject('demo').sources
@@ -88,21 +89,42 @@ describe('review loop', () => {
     expect(() => cli('edl', 'demo', '--version', '9')).toThrow(/no v9/)
   })
 
-  it('turns edits saved per draft before sources existed into project edits over that draft file', () => {
+  it('refuses a source ffprobe cannot read, so a bad import never breaks the project', () => {
+    writeFileSync(join(dir, 'notes.txt'), 'not media')
+    expect(() => cli('source', 'demo', 'notes.txt')).toThrow(/not a video or image/)
+    expect(() => store.getProject('demo')).toThrow(/not found/)
+  })
+
+  it('turns edits saved per draft before sources existed into project edits, once, skipping files that are gone', () => {
+    writeFileSync(join(dir, 'gone.mp4'), 'video')
     cli('post', 'old', 'cut.mp4')
-    const draft = store.getProject('old').drafts[0]!
+    cli('post', 'old', 'gone.mp4')
+    const [v1, v2] = store.getProject('old').drafts
     store.close()
-    const raw = new DatabaseSync(join(dir, 'review.db'))
-    raw.prepare('insert into edl_revision (draft_id, revision, clips, created_at) values (?, 1, ?, 1)').run(draft.id, JSON.stringify([{ startMs: 0, endMs: 900 }]))
-    raw.exec('pragma user_version = 0')
-    raw.close()
+    // What the editor before sources wrote: one edl_revision row per saved edit of a draft.
+    const legacy = (draftId: string, revision: number, endMs: number) => {
+      const raw = new DatabaseSync(join(dir, 'review.db'))
+      raw.prepare('insert into edl_revision (draft_id, revision, clips, created_at) values (?, ?, ?, ?)').run(draftId, revision, JSON.stringify([{ startMs: 0, endMs }]), revision)
+      raw.close()
+    }
+    legacy(v1!.id, 1, 900)
+    legacy(v2!.id, 1, 500)
+    unlinkSync(join(dir, 'gone.mp4'))
     store = openStore(join(dir, 'review.db'))
     const [source] = store.getProject('old').sources
+    expect(store.getProject('old').sources).toHaveLength(1)
     expect(source!.filePath).toBe(join(dir, 'cut.mp4'))
     expect(store.getEdit('old')!.edit).toEqual({ sections: [{ sourceId: source!.id, clips: [{ startMs: 0, endMs: 900 }] }], overlays: [] })
     store.close()
+
+    // An older server still on the per-draft editor keeps saving; the next open picks that edit up without duplicating the first.
+    legacy(v1!.id, 2, 700)
     store = openStore(join(dir, 'review.db'))
-    expect(store.getEdit('old')!.revision).toBe(1)
+    expect(store.getEdit('old')!.revision).toBe(2)
+    expect(store.getEdit('old')!.edit.sections[0]!.clips).toEqual([{ startMs: 0, endMs: 700 }])
+    store.close()
+    store = openStore(join(dir, 'review.db'))
+    expect(store.getEdit('old')!.revision).toBe(2)
   })
 
   it('deleting a root removes its replies', () => {

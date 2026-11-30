@@ -3,7 +3,8 @@ import { ReviewError, parseStatus, parseSlug } from '../shared/domain.ts'
 import { collectFeedback, feedbackJson, renderFeedback } from './feedback.ts'
 import { placedClips, sectionStarts, totalMs, type Edit } from '../shared/edit.ts'
 import { cutsOf, textIn } from '../shared/edl.ts'
-import type { Media } from './media.ts'
+import { resolve } from 'node:path'
+import { assertMedia, type Media } from './media.ts'
 import type { Store } from './store.ts'
 
 export const HELP = `Usage: npm run review -- <command>
@@ -52,6 +53,7 @@ export function runCli(argv: readonly string[], { store, media, baseUrl, cwd }: 
     case 'source': {
       const [slug, file, ...extra] = positionals
       if (!slug || !file || extra.length > 0) usage('source needs <slug> <file>')
+      assertMedia(resolve(cwd, file))
       const source = store.addSource({ slug, file, label: values.label, title: values.title, cwd })
       return `Added ${source.kind} source "${source.label}" to ${source.projectSlug}\n${baseUrl}/#/p/${source.projectSlug}/edit`
     }
