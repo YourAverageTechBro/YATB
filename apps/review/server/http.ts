@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { createReadStream, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { extname, join } from 'node:path'
-import { ReviewError, parseSlug, parseStatus, type Draft } from '../shared/domain.ts'
+import { basename, extname, join } from 'node:path'
+import { ReviewError, parseSlug, parseStatus, slugFromTitle, type Draft } from '../shared/domain.ts'
 import { parseEdit, positionAt, totalMs, withDefaults, type Edit, type EditRevision, type Source } from '../shared/edit.ts'
 import { fullClip, type ExportJob, type Job, type Peaks, type Probe, type Word } from '../shared/edl.ts'
-import { assertMedia, captionPlaylist, editCues, exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
+import { assertMedia, captionPlaylist, pickVideo, editCues, exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
 import type { Store } from './store.ts'
 
 export type SourceInfo = Source & Readonly<{ probe: Probe; words: Job<Word[]> | null; peaks: Job<Peaks> | null }>
@@ -76,6 +76,14 @@ function serveMedia(filePath: string | undefined, req: IncomingMessage, res: Ser
   stream.on('error', () => res.destroy())
   res.on('close', () => stream.destroy())
   stream.pipe(res)
+}
+
+// The browser names files by absolute path on this Mac; refuse anything that is not a readable video or image before it is stored.
+function parseMediaPath(input: unknown): string {
+  if (typeof input !== 'string' || !input.startsWith('/')) throw new ReviewError('file must be an absolute path')
+  try { statSync(input) } catch { throw new ReviewError(`${input} is not a file`) }
+  assertMedia(input)
+  return input
 }
 
 function requireProject(store: Store, slug: string) {
@@ -214,12 +222,28 @@ async function route(context: Context, req: IncomingMessage, res: ServerResponse
   }
   if (method === 'POST' && (m = /^\/api\/projects\/([^/]+)\/sources$/.exec(path))) {
     const body = await readJson(req)
-    if (typeof body.file !== 'string' || !body.file.startsWith('/')) throw new ReviewError('file must be an absolute path')
-    const slug = requireProject(store, m[1]!).project.slug
-    try { statSync(body.file) } catch { throw new ReviewError(`${body.file} is not a file`) }
-    assertMedia(body.file)
-    const source = store.addSource({ slug, file: body.file, label: typeof body.label === 'string' ? body.label : undefined })
+    const file = parseMediaPath(body.file)
+    const source = store.addSource({ slug: requireProject(store, m[1]!).project.slug, file, label: typeof body.label === 'string' ? body.label : undefined })
     return sendJson(res, 201, await sourceInfo(media, source))
+  }
+  // A new project starts from one recording, like opening a video in Descript; sourceInfo starts its transcription.
+  if (method === 'POST' && path === '/api/projects') {
+    const body = await readJson(req)
+    const file = parseMediaPath(body.file)
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : basename(file, extname(file))
+    const slug = slugFromTitle(title)
+    if (store.listProjects().some((p) => p.slug === slug)) {
+      // Picking the same video again reopens its project; a different video with the same name must not join it.
+      if (store.getProject(slug).sources.some((s) => s.filePath === file)) return sendJson(res, 200, { slug })
+      throw new ReviewError(`A project named ${slug} already exists. Pick another title.`, 409)
+    }
+    const source = store.addSource({ slug, file, title, label: 'Main take' })
+    await sourceInfo(media, source)
+    return sendJson(res, 201, { slug })
+  }
+  if (method === 'POST' && path === '/api/pick-video') {
+    await readJson(req) // the JSON content type keeps other sites from opening a picker on this Mac
+    return sendJson(res, 200, { file: await pickVideo() })
   }
   if (method === 'POST' && (m = /^\/api\/projects\/([^/]+)\/export$/.exec(path))) {
     const body = await readJson(req, MAX_EXPORT_BYTES)

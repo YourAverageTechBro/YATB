@@ -1,4 +1,5 @@
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -11,9 +12,10 @@ import { openStore } from '../server/store.ts'
 let server: Server
 let base: string
 let draftId: string
+let dir: string
 
 beforeAll(async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'review-media-'))
+  dir = mkdtempSync(join(tmpdir(), 'review-media-'))
   writeFileSync(join(dir, 'clip.mp4'), '0123456789')
   const store = openStore(join(dir, 'review.db'))
   draftId = store.postDraft({ slug: 'clip', file: join(dir, 'clip.mp4') }).draft.id
@@ -72,5 +74,39 @@ describe('JSON API', () => {
     expect(crossSite.status).toBe(415)
     const list = await (await fetch(`${base}/api/projects`)).json()
     expect(list[0]).toMatchObject({ slug: 'clip', latestVersion: 1, openCount: 0 })
+  })
+})
+
+const hasFfmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true } catch { return false } })()
+
+describe('POST /api/projects', () => {
+  const create = (body: unknown) => fetch(`${base}/api/projects`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+
+  it.skipIf(!hasFfmpeg)('starts a project from one recording, named after the file unless titled', async () => {
+    const file = join(dir, 'Building_Glendy ep 1.mp4')
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=d=1:s=64x64', file])
+    const created = await create({ file, title: '' })
+    expect(created.status).toBe(201)
+    expect(await created.json()).toEqual({ slug: 'building-glendy-ep-1' })
+    const project = await (await fetch(`${base}/api/projects/building-glendy-ep-1`)).json()
+    expect(project.project.title).toBe('Building_Glendy ep 1')
+    expect(project.sources).toMatchObject([{ filePath: file, label: 'Main take', kind: 'video' }])
+    expect(project.drafts).toEqual([])
+
+    const reopened = await create({ file })
+    expect(reopened.status).toBe(200)
+    expect(await reopened.json()).toEqual({ slug: 'building-glendy-ep-1' })
+    const other = join(dir, 'other.mp4')
+    copyFileSync(file, other)
+    const clash = await create({ file: other, title: 'building glendy EP 1' })
+    expect(clash.status).toBe(409)
+    expect((await clash.json()).error).toMatch(/already exists/)
+  })
+
+  it('refuses a relative path, a missing file, and a file that is not media', async () => {
+    expect((await create({ file: 'clip.mp4' })).status).toBe(400)
+    expect((await create({ file: join(dir, 'nope.mp4') })).status).toBe(400)
+    expect((await create({ file: join(dir, 'clip.mp4') })).status).toBe(422)
+    expect((await (await fetch(`${base}/api/projects`)).json()).map((p: { slug: string }) => p.slug)).not.toContain('clip-2')
   })
 })

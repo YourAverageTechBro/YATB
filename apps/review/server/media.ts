@@ -32,6 +32,18 @@ export function assertMedia(file: string): void {
   if (!streams.split('\n').includes('video')) throw new ReviewError(`${file} is not a video or image ffprobe can read`, 422)
 }
 
+// The server runs on Thomas's Mac, so it can show Finder's own picker and get back a real path; a browser file input only gives bytes.
+export async function pickVideo(): Promise<string | null> {
+  if (process.platform !== 'darwin') throw new ReviewError('The file picker needs macOS. Add the video with `npm run review -- source` instead.', 501)
+  try {
+    const { stdout } = await run('osascript', ['-e', 'activate', '-e', 'POSIX path of (choose file with prompt "Choose a video to edit" of type {"public.movie"})'])
+    return stdout.trim()
+  } catch (error) {
+    if (String((error as { stderr?: unknown }).stderr).includes('-128')) return null // Cancel
+    throw error
+  }
+}
+
 export function whisperModel(): string | undefined {
   if (process.env.YATB_WHISPER_MODEL) return process.env.YATB_WHISPER_MODEL
   // shortcut: scans the usual model folders, set YATB_WHISPER_MODEL once models live somewhere else.

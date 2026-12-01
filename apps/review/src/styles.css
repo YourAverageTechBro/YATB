@@ -7,6 +7,8 @@ html { background: var(--background); }
 body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--foreground); background: var(--background); font-family: 'Geist Variable', system-ui, sans-serif; }
 
 .review-home, .review-page { width: min(100%, 1400px); margin: 0 auto; padding: 16px; display: grid; gap: 14px; align-content: start; }
+.review-home-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.review-new-project { display: grid; justify-items: end; gap: 6px; }
 .review-home h1, .review-page h1 { margin: 2px 0 0; font-size: 22px; letter-spacing: -.025em; }
 .review-muted { color: var(--muted-foreground); font-size: 13px; text-decoration: none; margin: 0; }
 .review-error { color: var(--destructive); font-size: 13px; margin: 0; }

@@ -65,6 +65,12 @@ export function parseSlug(input: unknown): string {
   return input
 }
 
+export function slugFromTitle(title: string): string {
+  const slug = title.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  if (!slug) throw new ReviewError('title needs at least one letter or number')
+  return slug
+}
+
 export function parseBody(input: unknown): string {
   const body = typeof input === 'string' ? input.trim() : ''
   if (body.length === 0 || body.length > MAX_BODY_LENGTH) throw new ReviewError(`comment must be 1 to ${MAX_BODY_LENGTH} characters`)

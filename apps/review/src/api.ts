@@ -22,6 +22,8 @@ const project = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`
 export const api = {
   projects: () => call<ProjectSummary[]>('/api/projects'),
   project: (slug: string) => call<ProjectDetail>(project(slug)),
+  pickVideo: () => call<{ file: string | null }>('/api/pick-video', 'POST', {}),
+  createProject: (file: string, title: string) => call<{ slug: string }>('/api/projects', 'POST', { file, title }),
   addComment: (draftId: string, input: { parentId?: string; anchor: ReviewAnchor; body: string }) => call<Comment>(`/api/drafts/${draftId}/comments`, 'POST', input),
   editComment: (id: string, body: string) => call<Comment>(`/api/comments/${id}`, 'PATCH', { body }),
   setStatus: (id: string, status: CommentStatus) => call<Comment>(`/api/comments/${id}/status`, 'POST', { status }),
