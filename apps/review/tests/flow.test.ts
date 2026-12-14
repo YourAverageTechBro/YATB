@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { runCli } from '../server/cli.ts'
 import { withDefaults } from '../shared/edit.ts'
-import { createMedia } from '../server/media.ts'
+import { PROBE_CACHE, cacheKey, createMedia } from '../server/media.ts'
 import { openStore, type Store } from '../server/store.ts'
 
 // Cloudflare's build image has no ffmpeg; GitHub CI installs it, so the test still runs there.
@@ -91,6 +91,29 @@ describe('review loop', () => {
     cli('post', 'demo', 'cut.mp4')
     expect(() => cli('edl', 'demo', '--version', '2')).toThrow(/not made in the editor/)
     expect(() => cli('edl', 'demo', '--version', '9')).toThrow(/no v9/)
+  })
+
+  it('lets Claude read the script and cut words as new edit revisions, refusing a stale save', () => {
+    const file = join(dir, 'take.mp4')
+    writeFileSync(file, 'video')
+    store.addSource({ slug: 'demo', file, label: 'Main take' })
+    const cache = join(dir, 'cache', cacheKey(file))
+    mkdirSync(cache, { recursive: true })
+    writeFileSync(join(cache, PROBE_CACHE), JSON.stringify({ durationMs: 5000, fpsNum: 30, fpsDen: 1, hasAudio: true, width: 64, height: 64 }))
+    const words = ['so', 'um', 'today', 'we', 'build.'].map((text, i) => ({ text, startMs: i * 1000, endMs: i * 1000 + 800 }))
+    writeFileSync(join(cache, 'words.json'), JSON.stringify(words))
+
+    expect(cli('script', 'demo')).toBe('## section 0: Main take\n0:so 1:um 2:today 3:we 4:build.')
+    expect(cli('cut', 'demo', '1')).toMatch(/Cut 1-1 "um"\nSaved r1, 4.0s/)
+    expect(cli('script', 'demo')).toContain('0:so [1:um] 2:today')
+    expect(store.getEdit('demo')!.edit.sections[0]!.clips).toEqual([{ startMs: 0, endMs: 1000 }, { startMs: 2000, endMs: 5000 }])
+    expect(cli('cut', 'demo', '1', '--restore')).toContain('Saved r2, 5.0s')
+    expect(() => cli('cut', 'demo', '3-9')).toThrow(/not a word range/)
+
+    const { revision, edit } = JSON.parse(cli('edit', 'demo'))
+    writeFileSync(join(dir, 'edit.json'), JSON.stringify({ revision, edit: { ...edit, sections: [{ ...edit.sections[0], clips: [{ startMs: 2000, endMs: 5000 }] }] } }))
+    expect(cli('save-edit', 'demo', 'edit.json')).toContain('Saved r3, 3.0s')
+    expect(() => cli('save-edit', 'demo', 'edit.json')).toThrow(/based on r2 but demo is at r3/)
   })
 
   it('refuses a source ffprobe cannot read, so a bad import never breaks the project', () => {

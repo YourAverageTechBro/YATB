@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ReviewError, anchorStartMs, canTransition, parseAnchor, parseBody, parseSlug,
-  type Author, type Comment, type CommentStatus, type Draft, type Project, type ProjectDetail, type ProjectSummary, type ReviewAnchor,
+  type Attachment, type Author, type Comment, type CommentStatus, type Draft, type Project, type ProjectDetail, type ProjectSummary, type ReviewAnchor,
 } from '../shared/domain.ts'
 import { withDefaults, type Edit, type EditRevision, type Source, type SourceKind } from '../shared/edit.ts'
 
@@ -36,6 +36,16 @@ create table if not exists comment (
   check ((parent_id is null) = (status is not null))
 );
 create index if not exists comment_draft on comment(draft_id);
+create table if not exists comment_attachment (
+  id text primary key,
+  comment_id text not null references comment(id) on delete cascade,
+  name text not null,
+  mime text not null,
+  size_bytes integer not null,
+  file_path text not null,
+  created_at integer not null
+);
+create index if not exists comment_attachment_comment on comment_attachment(comment_id);
 create table if not exists source (
   id text primary key,
   project_slug text not null references project(slug),
@@ -100,6 +110,10 @@ function toComment(row: Row): Comment {
   return row.parent_id === null
     ? { ...base, parentId: null, status: row.status as CommentStatus }
     : { ...base, parentId: String(row.parent_id), status: null }
+}
+
+function toAttachment(row: Row): Attachment {
+  return { id: String(row.id), commentId: String(row.comment_id), name: String(row.name), mime: String(row.mime), sizeBytes: Number(row.size_bytes), filePath: String(row.file_path), createdAt: Number(row.created_at) }
 }
 
 export type Store = ReturnType<typeof openStore>
@@ -282,6 +296,7 @@ export function openStore(path: string = defaultDbPath()) {
         project: { slug, title: String(project.title), createdAt: Number(project.created_at) },
         drafts: all('select * from draft where project_slug = ? order by version', slug).map(toDraft),
         comments: all('select c.* from comment c join draft d on d.id = c.draft_id where d.project_slug = ? order by c.anchor_start_ms, c.created_at', slug).map(toComment),
+        attachments: all('select a.* from comment_attachment a join comment c on c.id = a.comment_id join draft d on d.id = c.draft_id where d.project_slug = ? order by a.created_at', slug).map(toAttachment),
         sources: listSources(slug),
       }
     },
@@ -293,9 +308,25 @@ export function openStore(path: string = defaultDbPath()) {
       return getComment(id)
     },
 
+    // The cascade removes the rows of the comment and its replies; their copied files go with them.
     deleteComment(id: string): void {
       getComment(id)
+      const files = all('select a.file_path from comment_attachment a join comment c on c.id = a.comment_id where c.id = ? or c.parent_id = ?', id, id).map((row) => String(row.file_path))
       db.prepare('delete from comment where id = ?').run(id)
+      for (const file of files) rmSync(dirname(file), { recursive: true, force: true })
+    },
+
+    // The caller has already copied the file to filePath, in a folder of its own named by attachmentId.
+    addAttachment(input: { id: string; commentId: string; name: string; mime: string; sizeBytes: number; filePath: string }): Attachment {
+      getComment(input.commentId)
+      db.prepare('insert into comment_attachment (id, comment_id, name, mime, size_bytes, file_path, created_at) values (?, ?, ?, ?, ?, ?, ?)')
+        .run(input.id, input.commentId, input.name, input.mime, input.sizeBytes, input.filePath, Date.now())
+      return toAttachment(one('select * from comment_attachment where id = ?', input.id)!)
+    },
+
+    getAttachment(id: string): Attachment | undefined {
+      const row = one('select * from comment_attachment where id = ?', id)
+      return row ? toAttachment(row) : undefined
     },
 
     replyAsClaude(idOrPrefix: string, text: unknown, status: CommentStatus = 'addressed'): { reply: Comment; root: Comment } {

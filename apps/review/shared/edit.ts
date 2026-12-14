@@ -1,5 +1,5 @@
 import { ReviewError } from './domain.ts'
-import { MIN_CLIP_MS, clipIndexAt, editedDurationMs, editedToSource, isKept, normalize, playableSource, sourceToEdited, type Clip, type Word } from './edl.ts'
+import { MIN_CLIP_MS, clipIndexAt, editedDurationMs, editedToSource, isKept, normalize, playableSource, sourceToEdited, type Clip, type Probe, type Rect, type Word } from './edl.ts'
 
 // A project's edit is always made of its original recordings. Each script section plays kept clips (source ms, sorted) of one
 // source; sections play in order. Overlays sit on top, placed in edited time.
@@ -8,13 +8,20 @@ export type Source = Readonly<{ id: string; projectSlug: string; filePath: strin
 export type Section = Readonly<{ sourceId: string; clips: readonly Clip[] }>
 // Fractions of the output frame: top-left corner and width. Height follows the content's aspect ratio.
 export type Box = Readonly<{ x: number; y: number; w: number }>
-export type OverlayContent = Readonly<{ kind: 'media'; sourceId: string; offsetMs: number }> | Readonly<{ kind: 'text'; text: string }>
+// `speed` plays a video overlay faster or slower (2 = twice as fast); absent means 1.
+export type OverlayContent = Readonly<{ kind: 'media'; sourceId: string; offsetMs: number; speed?: number }> | Readonly<{ kind: 'text'; text: string }>
 export type Overlay = Readonly<{ id: string; atMs: number; durationMs: number; box: Box; content: OverlayContent }>
 // Captions are always the edit's own transcript: the kept words, with Thomas's text corrections, in a box he can move.
 export type Captions = Readonly<{ on: boolean; box: Box }>
 // Corrected text per recording, keyed by word index in that recording's transcript. An empty string hides the word.
 export type Corrections = Readonly<Record<string, Readonly<Record<string, string>>>>
-export type Edit = Readonly<{ sections: readonly Section[]; overlays: readonly Overlay[]; captions: Captions; corrections: Corrections }>
+export const MIN_SPEED = 0.25, MAX_SPEED = 32
+export const ASPECTS = ['auto', '9:16', '16:9', '1:1'] as const
+export type Aspect = (typeof ASPECTS)[number]
+// The output frame. 'auto' follows the first recording's picture without its black bars. `video` places the recordings on it;
+// null means each recording's picture fills the frame, centered.
+export type Frame = Readonly<{ aspect: Aspect; video: Box | null }>
+export type Edit = Readonly<{ sections: readonly Section[]; overlays: readonly Overlay[]; captions: Captions; corrections: Corrections; frame: Frame }>
 export type Cue = Readonly<{ atMs: number; endMs: number; text: string }>
 export type EditRevision = Readonly<{ projectSlug: string; revision: number; edit: Edit; createdAt: number }>
 export type Pos = Readonly<{ section: number; sourceMs: number }>
@@ -22,6 +29,8 @@ export type PlacedClip = Clip & Readonly<{ section: number; index: number; sourc
 
 export const MAX_TEXT_LENGTH = 500
 export const DEFAULT_CAPTIONS: Captions = { on: true, box: { x: 0.08, y: 0.7, w: 0.84 } }
+export const DEFAULT_FRAME: Frame = { aspect: 'auto', video: null }
+export const MAX_VIDEO_SCALE = 4
 const CUE_WORDS = 4
 const CUE_CHARS = 24
 const CUE_GAP_MS = 500
@@ -30,7 +39,56 @@ const MAX_CORRECTION = 200
 
 // Edits saved before captions existed lack the newer fields.
 export function withDefaults(edit: Pick<Edit, 'sections' | 'overlays'> & Partial<Edit>): Edit {
-  return { sections: edit.sections, overlays: edit.overlays, captions: edit.captions ?? DEFAULT_CAPTIONS, corrections: edit.corrections ?? {} }
+  return { sections: edit.sections, overlays: edit.overlays, captions: edit.captions ?? DEFAULT_CAPTIONS, corrections: edit.corrections ?? {}, frame: edit.frame ?? DEFAULT_FRAME }
+}
+
+export const evenPx = (n: number) => Math.max(2, Math.round(n / 2) * 2)
+const pictureOf = (probe: Probe): Rect => probe.picture ?? { x: 0, y: 0, w: probe.width, h: probe.height }
+
+// Output pixels. A recording that fills its own frame keeps its size; any other shape gets a 1080-pixel short side.
+export function canvasSize(frame: Frame, first: Probe): { width: number; height: number } {
+  const picture = pictureOf(first)
+  if (frame.aspect === 'auto' && picture.w === first.width && picture.h === first.height) return { width: first.width, height: first.height }
+  // A detected picture is a few pixels off its intended shape (608x1080 for 9:16), so it snaps to a standard shape within 1%.
+  const exact = frame.aspect === 'auto' ? picture.w / picture.h : (([a, b]) => a! / b!)(frame.aspect.split(':').map(Number))
+  const ratio = [9 / 16, 4 / 5, 3 / 4, 1, 4 / 3, 16 / 9].find((r) => Math.abs(exact / r - 1) < 0.01) ?? exact
+  return ratio < 1 ? { width: 1080, height: evenPx(1080 / ratio) } : { width: evenPx(1080 * ratio), height: 1080 }
+}
+
+// Where a recording sits on the canvas, as fractions of it; its height follows the recording's aspect ratio.
+export function videoBox(frame: Frame, canvas: { width: number; height: number }, probe: Probe): Box {
+  if (frame.video) return frame.video
+  const picture = pictureOf(probe)
+  const scale = Math.max(canvas.width / picture.w, canvas.height / picture.h)
+  return {
+    x: (canvas.width / 2 - (picture.x + picture.w / 2) * scale) / canvas.width,
+    y: (canvas.height / 2 - (picture.y + picture.h / 2) * scale) / canvas.height,
+    w: Math.min(MAX_VIDEO_SCALE, (probe.width * scale) / canvas.width),
+  }
+}
+
+// The video at a new width, about the same center, so zooming keeps the subject where it was.
+export function resizeVideo(box: Box, w: number, canvas: { width: number; height: number }, probe: Probe): Box {
+  const height = (width: number) => (width * canvas.width * probe.height) / probe.width / canvas.height
+  const next = Math.max(0.05, Math.min(MAX_VIDEO_SCALE, w))
+  return { x: box.x + (box.w - next) / 2, y: box.y + (height(box.w) - height(next)) / 2, w: next }
+}
+
+// The part of a recording that lands on the canvas (`crop`, source pixels) and where it lands (`at`, canvas pixels), in even
+// pixels for yuv420. Null when the recording is moved entirely off the canvas.
+export function placement(box: Box, canvas: { width: number; height: number }, probe: Probe): { crop: Rect; at: Rect } | null {
+  const scale = (box.w * canvas.width) / probe.width
+  const left = box.x * canvas.width
+  const top = box.y * canvas.height
+  const x0 = Math.max(0, left), y0 = Math.max(0, top)
+  const x1 = Math.min(canvas.width, left + probe.width * scale), y1 = Math.min(canvas.height, top + probe.height * scale)
+  if (x1 - x0 < 2 || y1 - y0 < 2) return null
+  const even = (n: number) => Math.round(n / 2) * 2
+  const atX = Math.min(even(x0), canvas.width - 2), atY = Math.min(even(y0), canvas.height - 2)
+  const at = { x: atX, y: atY, w: Math.max(2, Math.min(canvas.width - atX, even(x1 - x0))), h: Math.max(2, Math.min(canvas.height - atY, even(y1 - y0))) }
+  const cropX = Math.min(even((x0 - left) / scale), probe.width - 2), cropY = Math.min(even((y0 - top) / scale), probe.height - 2)
+  const crop = { x: cropX, y: cropY, w: Math.max(2, Math.min(probe.width - cropX, even((x1 - x0) / scale))), h: Math.max(2, Math.min(probe.height - cropY, even((y1 - y0) / scale))) }
+  return { crop, at }
 }
 
 export function wordText(edit: Edit, sourceId: string, index: number, original: string): string {
@@ -199,8 +257,9 @@ function parseOverlay(value: unknown, sources: SourceLimits): Overlay {
     const source = typeof content.sourceId === 'string' ? sources.get(content.sourceId) : undefined
     if (!source) throw new ReviewError('overlay media must be one of the project sources')
     const offsetMs = Math.max(0, Math.round(finite(content.offsetMs, 'overlay offsetMs')))
-    if (source.kind === 'video') durationMs = Math.min(durationMs, source.durationMs - offsetMs)
-    parsed = { kind: 'media', sourceId: String(content.sourceId), offsetMs }
+    const speed = content.speed === undefined ? 1 : Math.max(MIN_SPEED, Math.min(MAX_SPEED, finite(content.speed, 'overlay speed')))
+    if (source.kind === 'video') durationMs = Math.min(durationMs, (source.durationMs - offsetMs) / speed)
+    parsed = { kind: 'media', sourceId: String(content.sourceId), offsetMs, ...(speed === 1 ? {} : { speed }) }
   } else throw new ReviewError("overlay content.kind must be 'media' or 'text'")
   if (durationMs < MIN_CLIP_MS) throw new ReviewError('overlay is shorter than a frame')
   return { id: o.id, atMs, durationMs, box: parsedBox, content: parsed }
@@ -228,8 +287,11 @@ export function parseEdit(input: unknown, sources: SourceLimits): Edit {
   if (sections.length === 0) throw new ReviewError('an edit must keep at least one clip')
   const captions = (value.captions ?? DEFAULT_CAPTIONS) as Record<string, unknown>
   if (typeof captions.on !== 'boolean') throw new ReviewError('captions.on must be true or false')
+  const frame = (value.frame ?? DEFAULT_FRAME) as Record<string, unknown>
+  if (!ASPECTS.includes(frame.aspect as Aspect)) throw new ReviewError(`frame.aspect must be one of ${ASPECTS.join(', ')}`)
   return {
     sections, overlays: value.overlays.map((o) => parseOverlay(o, sources)),
     captions: { on: captions.on, box: parseBox(captions.box) }, corrections: parseCorrections(value.corrections, sources),
+    frame: { aspect: frame.aspect as Aspect, video: frame.video == null ? null : parseBox(frame.video) },
   }
 }

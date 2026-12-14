@@ -7,6 +7,8 @@ html { background: var(--background); }
 body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--foreground); background: var(--background); font-family: 'Geist Variable', system-ui, sans-serif; }
 
 .review-home, .review-page { width: min(100%, 1400px); margin: 0 auto; padding: 16px; display: grid; gap: 14px; align-content: start; }
+.review-home-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.review-new-project { display: grid; justify-items: end; gap: 6px; }
 .review-home h1, .review-page h1 { margin: 2px 0 0; font-size: 22px; letter-spacing: -.025em; }
 .review-muted { color: var(--muted-foreground); font-size: 13px; text-decoration: none; margin: 0; }
 .review-error { color: var(--destructive); font-size: 13px; margin: 0; }
@@ -48,6 +50,18 @@ body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--foreground);
 .comment-composer { gap: 0; }
 .comment-composer form { display: grid; min-width: 0; gap: 10px; padding: 0 14px; }
 .comment-composer textarea { min-height: 88px; }
+.comment-composer-actions { display: flex; gap: 8px; }
+.comment-composer-actions button[type="submit"] { flex: 1; }
+.comment-files { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.comment-files li { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.comment-files li > span:first-of-type { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comment-files svg { width: 14px; height: 14px; flex: none; }
+.comment-files button { margin-left: auto; }
+.comment-attachments { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.comment-attachments li { display: grid; gap: 4px; min-width: 0; }
+.comment-attachments img, .comment-attachments video { width: 100%; max-height: 240px; object-fit: contain; border-radius: 6px; border: 1px solid var(--border); background: var(--muted); }
+.comment-attachment-name { display: flex; align-items: center; gap: 4px; font-size: 13px; overflow-wrap: anywhere; }
+.comment-attachment-name svg { width: 14px; height: 14px; flex: none; }
 .comment-anchor-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .comment-timestamp { font: 600 13px 'Geist Mono Variable', monospace; margin-right: auto; }
 .review-comments-content { display: grid; gap: 10px; align-content: start; }
@@ -95,7 +109,9 @@ body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--foreground);
 .ed-right { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-height: 0; background: var(--sidebar); }
 .ed-video { position: relative; min-height: 0; display: grid; place-items: center; overflow: hidden; }
 .ed-stage { position: relative; background: #000; overflow: hidden; }
-.ed-stage > video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; cursor: pointer; visibility: hidden; }
+.ed-stage > video { position: absolute; max-width: none; object-fit: fill; visibility: hidden; }
+.ed-video-layer { cursor: pointer; }
+.ed-video-layer[data-selected] { cursor: move; }
 .ed-stage > video[data-active] { visibility: visible; }
 .ed-overlay { position: absolute; cursor: move; visibility: hidden; touch-action: none; }
 .ed-overlay[data-on], .ed-overlay[data-selected] { visibility: visible; }
@@ -158,3 +174,4 @@ body { margin: 0; min-width: 320px; min-height: 100vh; color: var(--foreground);
 .ed-correct { display: flex; flex: 1; align-items: center; gap: 8px; }
 .ed-correct input { flex: 1; }
 .ed-captions > img { pointer-events: none; }
+.ed-video-size { width: 10rem; }

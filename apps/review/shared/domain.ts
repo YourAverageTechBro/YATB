@@ -55,7 +55,40 @@ export type Reply = CommentBase & Readonly<{ parentId: string; status: null }>
 export type Comment = RootComment | Reply
 export type Thread = Readonly<{ root: RootComment; replies: readonly Reply[] }>
 
-export type ProjectDetail = Readonly<{ project: Project; drafts: readonly Draft[]; comments: readonly Comment[]; sources: readonly Source[] }>
+// A file Thomas attaches to a comment as context: a PDF, a photo, or a video. Stored as a copy, so moving the original breaks nothing.
+export type Attachment = Readonly<{ id: string; commentId: string; name: string; mime: string; sizeBytes: number; filePath: string; createdAt: number }>
+export type AttachmentKind = 'pdf' | 'image' | 'video'
+
+export type ProjectDetail = Readonly<{ project: Project; drafts: readonly Draft[]; comments: readonly Comment[]; attachments: readonly Attachment[]; sources: readonly Source[] }>
+
+export const MAX_ATTACHMENT_BYTES = 4 * 1024 ** 3
+const ATTACHMENT_TYPES: Readonly<Record<string, string>> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic',
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+}
+export const ATTACHMENT_ACCEPT = Object.keys(ATTACHMENT_TYPES).join(',')
+
+// The type comes from the extension, not the browser's guess, so the server only ever serves the three kinds it accepts.
+export function parseAttachmentName(input: unknown): { name: string; mime: string } {
+  const name = typeof input === 'string' ? input.trim().replace(/[/\\\0]/g, '_') : ''
+  const ext = /\.[^.]+$/.exec(name)?.[0]?.toLowerCase() ?? ''
+  const mime = ATTACHMENT_TYPES[ext]
+  if (!name || name.length > 200 || !mime) throw new ReviewError('attach a PDF, a photo (png, jpg, webp, gif, heic), or a video (mp4, mov, webm)', 415)
+  return { name, mime }
+}
+
+export function attachmentKind(mime: string): AttachmentKind {
+  return mime === 'application/pdf' ? 'pdf' : mime.startsWith('image/') ? 'image' : 'video'
+}
+
+export function formatBytes(bytes: number): string {
+  const units = ['B', 'KB', 'MB', 'GB']
+  let value = bytes
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++ }
+  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`
+}
 
 export const MAX_BODY_LENGTH = 4000
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
@@ -63,6 +96,12 @@ const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 export function parseSlug(input: unknown): string {
   if (typeof input !== 'string' || !SLUG.test(input)) throw new ReviewError('slug must be kebab-case, like my-video-review')
   return input
+}
+
+export function slugFromTitle(title: string): string {
+  const slug = title.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  if (!slug) throw new ReviewError('title needs at least one letter or number')
+  return slug
 }
 
 export function parseBody(input: unknown): string {
@@ -108,6 +147,13 @@ export function formatTimestamp(milliseconds: number): string {
 
 export function formatAnchor(anchor: ReviewAnchor): string {
   return anchor.kind === 'point' ? formatTimestamp(anchor.atMs) : `${formatTimestamp(anchor.startMs)}–${formatTimestamp(anchor.endMs)}`
+}
+
+// Files keyed by the comment they're attached to.
+export function attachmentsByComment(attachments: readonly Attachment[]): ReadonlyMap<string, readonly Attachment[]> {
+  const byComment = new Map<string, Attachment[]>()
+  for (const file of attachments) byComment.set(file.commentId, [...(byComment.get(file.commentId) ?? []), file])
+  return byComment
 }
 
 export function commentThreads(comments: readonly Comment[]): Thread[] {

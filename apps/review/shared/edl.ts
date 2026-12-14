@@ -3,7 +3,9 @@ export type Span = Readonly<{ startMs: number; endMs: number }>
 export type Clip = Span
 export type Word = Span & Readonly<{ text: string }>
 export type Edge = 'start' | 'end'
-export type Probe = Readonly<{ durationMs: number; fpsNum: number; fpsDen: number; hasAudio: boolean; width: number; height: number }>
+export type Rect = Readonly<{ x: number; y: number; w: number; h: number }>
+// `picture` is the part of the frame that is not black bars, in display pixels; absent means the whole frame.
+export type Probe = Readonly<{ durationMs: number; fpsNum: number; fpsDen: number; hasAudio: boolean; width: number; height: number; picture?: Rect }>
 export type Peaks = Readonly<{ perSecond: number; values: readonly number[] }>
 export type Job<T> = Readonly<{ status: 'pending' } | { status: 'ready'; value: T } | { status: 'failed'; error: string }>
 export type ExportJob = Readonly<{ status: 'running'; progress: number } | { status: 'done'; version: number; file: string } | { status: 'failed'; error: string }>

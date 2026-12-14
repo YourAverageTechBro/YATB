@@ -1,13 +1,14 @@
+import { FileText } from 'lucide-react'
 import { useState, type KeyboardEvent } from 'react'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@yatb/ui/alert-dialog'
 import { Badge } from '@yatb/ui/badge'
 import { Button } from '@yatb/ui/button'
 import { Card } from '@yatb/ui/card'
 import { Textarea } from '@yatb/ui/textarea'
-import { MAX_BODY_LENGTH, formatAnchor, nextStatuses, type Comment, type CommentStatus, type ReviewAnchor, type Thread } from '../../shared/domain.ts'
+import { MAX_BODY_LENGTH, attachmentKind, formatAnchor, formatBytes, nextStatuses, type Attachment, type Comment, type CommentStatus, type ReviewAnchor, type Thread } from '../../shared/domain.ts'
 import { api } from '../api.ts'
 
-type Props = Readonly<{ thread: Thread; onSeek: (anchor: ReviewAnchor) => void; onChanged: () => Promise<void> }>
+type Props = Readonly<{ thread: Thread; files: ReadonlyMap<string, readonly Attachment[]>; onSeek: (anchor: ReviewAnchor) => void; onChanged: () => Promise<void> }>
 
 // Claude moves open -> addressed through the CLI; the UI only offers Thomas's decisions.
 const THOMAS_ACTIONS: Partial<Record<CommentStatus, string>> = { resolved: 'Resolve', open: 'Reopen' }
@@ -27,11 +28,27 @@ function TextForm({ label, initial, submitLabel, onSubmit, onCancel }: { label: 
   </form>
 }
 
+// Photos and videos play inline; a PDF opens in a new tab. Each one links to the full file.
+function Attachments({ files }: { files: readonly Attachment[] | undefined }) {
+  if (!files?.length) return null
+  return <ul className="comment-attachments">
+    {files.map((file) => {
+      const src = `/media/attachment/${file.id}`
+      const kind = attachmentKind(file.mime)
+      return <li key={file.id} data-kind={kind}>
+        {kind === 'image' && <a href={src} target="_blank" rel="noreferrer"><img src={src} alt={file.name} loading="lazy" /></a>}
+        {kind === 'video' && <video src={src} controls preload="metadata" aria-label={file.name} />}
+        <a href={src} target="_blank" rel="noreferrer" className="comment-attachment-name">{kind === 'pdf' && <FileText aria-hidden />}{file.name}<span className="review-muted"> {formatBytes(file.sizeBytes)}</span></a>
+      </li>
+    })}
+  </ul>
+}
+
 function Author({ comment }: { comment: Comment }) {
   return comment.author === 'claude' ? <Badge variant="secondary">Claude</Badge> : <strong>Thomas</strong>
 }
 
-export function CommentCard({ thread: { root, replies }, onSeek, onChanged }: Props) {
+export function CommentCard({ thread: { root, replies }, files, onSeek, onChanged }: Props) {
   const [mode, setMode] = useState<'view' | 'edit' | 'reply'>('view')
   const [editing, setEditing] = useState<Comment>()
   const [error, setError] = useState('')
@@ -52,6 +69,7 @@ export function CommentCard({ thread: { root, replies }, onSeek, onChanged }: Pr
     {editing?.id === root.id
       ? <TextForm label="Edit comment" initial={root.body} submitLabel="Save" onSubmit={(text) => run(() => api.editComment(root.id, text))} onCancel={() => setEditing(undefined)} />
       : <p className="review-body">{root.body}</p>}
+    <Attachments files={files.get(root.id)} />
     {replies.map((reply) => <div key={reply.id} className="review-reply" data-author={reply.author}>
       <div className="review-reply-head"><Author comment={reply} />
         <span className="review-reply-actions">
@@ -62,6 +80,7 @@ export function CommentCard({ thread: { root, replies }, onSeek, onChanged }: Pr
       {editing?.id === reply.id
         ? <TextForm label="Edit reply" initial={reply.body} submitLabel="Save" onSubmit={(text) => run(() => api.editComment(reply.id, text))} onCancel={() => setEditing(undefined)} />
         : <p className="review-body">{reply.body}</p>}
+      <Attachments files={files.get(reply.id)} />
     </div>)}
     {error && <p role="alert" className="review-error">{error}</p>}
     {mode === 'reply'

@@ -347,7 +347,8 @@ try {
   assert(titleOn > titleOff + 0.02, `the white title text is burned in where it was dragged (${(titleOn * 100).toFixed(1)}% white pixels vs ${(titleOff * 100).toFixed(1)}% after it ends)`)
   const exported = JSON.parse(cli('edl', SLUG, '--version', '1')).captions
   const fixedCue = exported.cues.find((c) => c.text.includes('GLENDEE'))
-  const gap = exported.cues.find((c, i) => (exported.cues[i + 1]?.atMs ?? Infinity) - c.endMs > 800)
+  // A pause between two cues; the last cue has no next one, and sampling after it would run past the end of the file.
+  const gap = exported.cues.find((c, i) => i + 1 < exported.cues.length && exported.cues[i + 1].atMs - c.endMs > 800)
   assert(fixedCue && gap, `the exported edit's captions carry the correction ("${fixedCue?.text}") among ${exported.cues.length} cues`)
   const cb = exported.box
   const captionBox = { x: cb.x * W, y: cb.y * H, w: cb.w * W, h: cb.w * W * 0.25 }

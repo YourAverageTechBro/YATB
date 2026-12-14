@@ -55,7 +55,7 @@ export function textImage(text: string, widthPx: number, scale = 0.1, lines?: nu
 }
 
 const CAPTION_SCALE = 0.085
-const CAPTION_LINES = 2
+const CAPTION_LINES = 1 // Thomas (Dec 9, 2026): captions show one line at a time; long cues shrink to fit
 
 export function captionImage(text: string, widthPx: number): string {
   return textImage(text, widthPx, CAPTION_SCALE, CAPTION_LINES)

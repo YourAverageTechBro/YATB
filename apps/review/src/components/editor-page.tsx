@@ -3,18 +3,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@yatb/ui/button'
 import { Progress } from '@yatb/ui/progress'
 import { Input } from '@yatb/ui/input'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@yatb/ui/select'
+import { Slider } from '@yatb/ui/slider'
 import { Textarea } from '@yatb/ui/textarea'
 import { formatTimestamp } from '../../shared/domain.ts'
 import {
-  captionCues, correct, editedAt, insertSection, locate, moveSection, positionAt, removeOverlay, totalMs, upsertOverlay, withClips, wordText,
-  type Box, type Edit, type Overlay, type Pos,
+  ASPECTS, MAX_VIDEO_SCALE, captionCues, correct, editedAt, insertSection, locate, moveSection, positionAt, removeOverlay, resizeVideo, totalMs, upsertOverlay,
+  videoBox, withClips, wordText, type Aspect, type Box, type Edit, type Overlay, type Pos,
 } from '../../shared/edit.ts'
 import { clipIndexAt, cut, editedDurationMs, fullClip, isKept, removeClip, restore, split, tokensOf, trim, wordIndexAt, wordSpan, type Edge, type Peaks, type Word } from '../../shared/edl.ts'
 import { api, type EditorPayload, type SourceInfo } from '../api.ts'
 import { setVersionInHash } from '../route.ts'
 import { captionImage } from '../text-image.ts'
 import { AddMenu } from './add-menu.tsx'
-import { CAPTIONS_ID, Preview, outputFrame, overlayImage, type PreviewHandle } from './preview.tsx'
+import { CAPTIONS_ID, Preview, VIDEO_ID, outputFrame, overlayImage, type PreviewHandle } from './preview.tsx'
 import { Timeline, type ClipRef, type Marker, type Tool } from './timeline.tsx'
 import { Transcript, type Selection, type TranscriptSection } from './transcript.tsx'
 
@@ -45,6 +47,9 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
   const saving = useRef<Promise<unknown>>(Promise.resolve())
   // The edit last confirmed by the server, so export renders exactly what is on screen.
   const lastSaved = useRef<{ json: string; revision: number } | null>(null)
+  // The newest revision this tab knows about, and how many of its own saves are still in flight.
+  const knownRevision = useRef(0)
+  const unsaved = useRef(0)
   const [pos, setPos] = useState<Pos>({ section: 0, sourceMs: 0 })
   const [playing, setPlaying] = useState(false)
   const [selection, setSelection] = useState<Selection | null>(null)
@@ -57,6 +62,8 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
   const [title, setTitle] = useState(slug)
 
   const edit = history?.present
+  const dataRef = useRef(data)
+  dataRef.current = data
   const sources = useMemo(() => new Map((data?.sources ?? []).map((s) => [s.id, s])), [data])
   const durations = useMemo(() => new Map([...sources].map(([id, s]) => [id, s.probe.durationMs])), [sources])
   const labels = useMemo(() => new Map([...sources].map(([id, s]) => [id, s.label])), [sources])
@@ -79,6 +86,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
         setTitle(project.project.title)
         setHistory((h) => h ?? { past: [], present: next.base.edit, future: [] })
         setRevision((r) => r || next.base.revision)
+        knownRevision.current = Math.max(knownRevision.current, next.latestRevision)
         if (next.base.revision > 0) lastSaved.current ??= { json: JSON.stringify(next.base.edit), revision: next.base.revision }
         if (next.sources.some(pending)) timer = setTimeout(load, 1500)
       } catch (reason) {
@@ -96,15 +104,40 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
 
   const save = useCallback((next: Edit) => {
     setSaveState('saving')
+    unsaved.current++
     saving.current = saving.current.then(() => api.saveEdit(slug, next)).then((saved) => {
+      knownRevision.current = Math.max(knownRevision.current, saved.revision)
       lastSaved.current = { json: JSON.stringify(next), revision: saved.revision }
       setRevision(saved.revision)
       setSaveState('saved')
-    }, () => setSaveState('failed'))
+    }, () => setSaveState('failed')).finally(() => { unsaved.current-- })
   }, [slug])
 
   const historyRef = useRef(history)
   historyRef.current = history
+
+  // Edits saved outside this tab (Claude through the review CLI, another window) arrive as one undoable step. Revisions from
+  // before the editor opened are not applied, so opening an older version is not pulled forward.
+  useEffect(() => {
+    const timer = setInterval(async () => {
+      if (unsaved.current > 0 || !historyRef.current) return
+      const latest = await api.latestEdit(slug).catch(() => null)
+      const h = historyRef.current
+      if (!latest || !h || unsaved.current > 0 || latest.revision <= knownRevision.current) return
+      knownRevision.current = latest.revision
+      lastSaved.current = { json: JSON.stringify(latest.edit), revision: latest.revision }
+      setRevision(latest.revision)
+      if (JSON.stringify(latest.edit) === JSON.stringify(h.present)) return
+      const updated = { past: [...h.past, h.present], present: latest.edit, future: [] }
+      historyRef.current = updated
+      setHistory(updated)
+      dropStaleSelection(h.present, latest.edit)
+      // A section or overlay from a recording this tab has not loaded needs the editor payload again.
+      const loaded = new Set(dataRef.current?.sources.map((s) => s.id))
+      if ([...latest.edit.sections.map((s) => s.sourceId), ...latest.edit.overlays.flatMap((o) => (o.content.kind === 'media' ? [o.content.sourceId] : []))].some((id) => !loaded.has(id))) setReload((r) => r + 1)
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [slug])
 
   const apply = useCallback((from: Edit, updated: History) => {
     historyRef.current = updated
@@ -191,6 +224,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
     return index >= 0 ? { section: selectedClip.section, index } : null
   })() : null
   const overlay = edit?.overlays.find((o) => o.id === selectedOverlay)
+  const firstProbe = sources.get(edit?.sections[0]?.sourceId ?? '')?.probe
 
   const editSection = useCallback((section: number, change: (clips: Edit['sections'][number]['clips'], durationMs: number) => Edit['sections'][number]['clips']) => {
     const e = editRef.current
@@ -256,7 +290,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
   const onOverlayTime = useCallback((id: string, atMs: number, durationMs: number) => setOverlay(id, (o) => ({ ...o, atMs, durationMs })), [setOverlay])
   const onOverlayBox = useCallback((id: string, box: Box) => {
     const e = editRef.current
-    if (id === CAPTIONS_ID) { if (e) commit({ ...e, captions: { ...e.captions, box } }) } else setOverlay(id, (o) => ({ ...o, box }))
+    if (id === CAPTIONS_ID) { if (e) commit({ ...e, captions: { ...e.captions, box } }) } else if (id === VIDEO_ID) { if (e) commit({ ...e, frame: { ...e.frame, video: box } }) } else setOverlay(id, (o) => ({ ...o, box }))
   }, [commit, setOverlay])
 
   const setCaptions = useCallback((on: boolean) => {
@@ -267,7 +301,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
 
   const deleteOverlay = useCallback(() => {
     const e = editRef.current
-    if (!e || !selectedOverlay) return
+    if (!e || !selectedOverlay || selectedOverlay === VIDEO_ID) return
     if (selectedOverlay === CAPTIONS_ID) return setCaptions(false)
     commit(removeOverlay(e, selectedOverlay))
     setSelectedOverlay(null)
@@ -343,7 +377,7 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
       const width = outputFrame(edit, sources).width
       const text = Object.fromEntries(edit.overlays.flatMap((o) => { const url = overlayImage(o, width); return url ? [[o.id, url]] : [] }))
       const captionWidth = edit.captions.box.w * width
-      const { jobId } = await api.startExport(slug, saved, text, { cues: cues.map((c) => captionImage(c.text, captionWidth)), blank: captionImage('', captionWidth) })
+      const { jobId } = await api.startExport(slug, saved, text, { cues: edit.captions.on ? cues.map((c) => captionImage(c.text, captionWidth)) : [], blank: captionImage('', captionWidth) })
       for (;;) {
         await new Promise((done) => setTimeout(done, 1000))
         const job = await api.exportJob(jobId)
@@ -375,6 +409,10 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
           }}
           onText={() => addOverlay({ kind: 'text', text: 'Your text here' }, TEXT_MS, { x: 0.1, y: 0.3, w: 0.8 })}
           onImport={importSource} />
+        <Select value={edit?.frame.aspect ?? 'auto'} disabled={!edit} onValueChange={(aspect) => edit && commit({ ...edit, frame: { aspect: aspect as Aspect, video: null } })}>
+          <SelectTrigger aria-label="Frame" size="sm"><SelectValue /></SelectTrigger>
+          <SelectContent>{ASPECTS.map((a) => <SelectItem key={a} value={a}>{ASPECT_LABELS[a]}</SelectItem>)}</SelectContent>
+        </Select>
         <Button variant={edit?.captions.on ? 'secondary' : 'outline'} size="sm" aria-pressed={edit?.captions.on ?? false} disabled={!edit} onClick={() => edit && setCaptions(!edit.captions.on)}><Captions /> Captions</Button>
         <Button variant="outline" size="sm" onClick={() => setShowCuts((s) => !s)}>{showCuts ? <EyeOff /> : <Eye />} {showCuts ? 'Collapse cuts' : 'Show cuts'}</Button>
         {exportState.phase === 'running'
@@ -421,6 +459,8 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
           <span className="review-muted">Generated from the script. Fix a word by selecting it and pressing ⏎. Drag on the video to move, corner to resize.</span>
           <Button variant="ghost" size="sm" onClick={() => setCaptions(false)}><Trash2 /> Hide captions</Button>
         </div>}
+        {selectedOverlay === VIDEO_ID && edit && firstProbe && <VideoInspector key={JSON.stringify(edit.frame)} edit={edit} probe={firstProbe} canvas={outputFrame(edit, sources)}
+          onBox={(box) => commit({ ...edit, frame: { ...edit.frame, video: box } })} onFill={() => commit({ ...edit, frame: { ...edit.frame, video: null } })} />}
         {overlay && <div className="ed-inspector" aria-label="Overlay">
           {overlay.content.kind === 'text'
             ? <Textarea aria-label="Overlay text" key={`${overlay.id}:${overlay.content.text}`} defaultValue={overlay.content.text} rows={2}
@@ -439,4 +479,20 @@ export function EditorPage({ slug, version }: { slug: string; version?: number }
       onTool={chooseTool} onSelectClip={selectClip} onSelectOverlay={selectOverlay} onSplit={splitAt} onDeleteClip={deleteClip} onTrim={onTrim} onOverlayTime={onOverlayTime}
       editedMs={editedMs} follow={playing} markers={markers} onSeek={seekEdited} />}
   </main>
+}
+
+const ASPECT_LABELS: Record<Aspect, string> = { auto: 'Frame: recording', '9:16': 'Frame: 9:16 vertical', '16:9': 'Frame: 16:9 wide', '1:1': 'Frame: 1:1 square' }
+
+// The recordings' size on the frame, kept about its center; the slider saves one revision when released.
+function VideoInspector({ edit, probe, canvas, onBox, onFill }: Readonly<{
+  edit: Edit; probe: SourceInfo['probe']; canvas: { width: number; height: number }; onBox: (box: Box) => void; onFill: () => void
+}>) {
+  const box = videoBox(edit.frame, canvas, probe)
+  return <div className="ed-inspector" aria-label="Video">
+    <span>Video</span>
+    <Slider className="ed-video-size" min={0.1} max={MAX_VIDEO_SCALE} step={0.01} defaultValue={[box.w]} aria-label="Video size"
+      onValueCommit={([w]) => w !== undefined && onBox(resizeVideo(box, w, canvas, probe))} />
+    <span className="review-muted">Drag on the video to move it.</span>
+    <Button variant="ghost" size="sm" disabled={edit.frame.video === null} onClick={onFill}>Fill frame</Button>
+  </div>
 }
