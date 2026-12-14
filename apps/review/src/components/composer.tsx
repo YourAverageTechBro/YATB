@@ -1,6 +1,7 @@
 import { MessageSquare, Paperclip, X } from 'lucide-react'
 import { useImperativeHandle, useRef, useState, type ClipboardEvent, type KeyboardEvent, type Ref } from 'react'
 import { Button } from '@yatb/ui/button'
+import { Input } from '@yatb/ui/input'
 import { Card } from '@yatb/ui/card'
 import { Textarea } from '@yatb/ui/textarea'
 import { ATTACHMENT_ACCEPT, MAX_BODY_LENGTH, formatBytes, formatTimestamp, type ReviewAnchor } from '../../shared/domain.ts'
@@ -98,7 +99,7 @@ export function Composer({ ref, draftId, playheadMs, onFocusComposer, onPosted }
       {anchor === undefined && <p role="alert" className="review-error">Out must be after in.</p>}
       {error && <p role="alert" className="review-error">{error}</p>}
       <div className="comment-composer-actions">
-        <input ref={picker} type="file" hidden multiple accept={ATTACHMENT_ACCEPT} onChange={(event) => { addFiles(event.target.files); event.target.value = '' }} />
+        <Input ref={picker} type="file" hidden multiple accept={ATTACHMENT_ACCEPT} onChange={(event) => { addFiles(event.target.files); event.target.value = '' }} />
         <Button type="button" variant="outline" onClick={() => picker.current?.click()}><Paperclip /> Attach</Button>
         <Button type="submit" disabled={!canSubmit}><MessageSquare /> {saving ? (files.length ? 'Uploading…' : 'Saving…') : 'Add comment'}</Button>
       </div>
