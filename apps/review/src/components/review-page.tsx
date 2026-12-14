@@ -4,7 +4,7 @@ import { Alert, AlertDescription } from '@yatb/ui/alert'
 import { Badge } from '@yatb/ui/badge'
 import { Button } from '@yatb/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@yatb/ui/select'
-import { commentThreads, anchorStartMs, type ReviewAnchor } from '../../shared/domain.ts'
+import { attachmentsByComment, commentThreads, anchorStartMs, type ReviewAnchor } from '../../shared/domain.ts'
 import { editHref, setVersionInHash } from '../route.ts'
 import { api } from '../api.ts'
 import { usePolled } from '../use-polled.ts'
@@ -35,6 +35,7 @@ export function ReviewPage({ slug, version }: { slug: string; version?: number }
   const draft = data?.drafts.find((candidate) => candidate.version === viewing)
 
   const threads = useMemo(() => commentThreads(data?.comments.filter((c) => c.draftId === draft?.id) ?? []), [data, draft?.id])
+  const files = useMemo(() => attachmentsByComment(data?.attachments ?? []), [data])
   const markers = useMemo(() => threads.map(({ root }) => ({ commentId: root.id, anchor: root.anchor })), [threads])
   const visible = filter === 'all' ? threads : threads.filter(({ root }) => root.status !== 'resolved')
   // Claude replies on the version Thomas commented on, so unresolved threads from older versions follow him to the newer one.
@@ -117,12 +118,12 @@ export function ReviewPage({ slug, version }: { slug: string; version?: number }
               <SelectContent><SelectItem value="unresolved">Unresolved</SelectItem><SelectItem value="all">All</SelectItem></SelectContent>
             </Select>
           </div>
-          {visible.length === 0 ? <p className="review-muted">{threads.length === 0 ? 'No comments yet.' : 'Nothing unresolved.'}</p> : visible.map((thread) => <CommentCard key={thread.root.id} thread={thread} onSeek={seek} onChanged={refresh} />)}
+          {visible.length === 0 ? <p className="review-muted">{threads.length === 0 ? 'No comments yet.' : 'Nothing unresolved.'}</p> : visible.map((thread) => <CommentCard key={thread.root.id} thread={thread} files={files} onSeek={seek} onChanged={refresh} />)}
         </section>
         {carried.map(({ draft: earlier, threads: earlierThreads }) => <section key={earlier.id} className="review-comments-content" aria-label={`Unresolved on v${earlier.version}`}>
           <h3 className="review-earlier-head">Unresolved on v{earlier.version} <Badge variant="secondary">{earlierThreads.length}</Badge></h3>
           <p className="review-muted">Timestamps refer to v{earlier.version}. Clicking one opens that version.</p>
-          {earlierThreads.map((thread) => <CommentCard key={thread.root.id} thread={thread} onSeek={() => setVersionInHash(slug, earlier.version)} onChanged={refresh} />)}
+          {earlierThreads.map((thread) => <CommentCard key={thread.root.id} thread={thread} files={files} onSeek={() => setVersionInHash(slug, earlier.version)} onChanged={refresh} />)}
         </section>)}
       </aside>
     </div>}

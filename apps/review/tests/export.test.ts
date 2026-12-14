@@ -30,19 +30,30 @@ describe('whisper words', () => {
 describe('export plan', () => {
   it('snaps cuts to frames, keeps whole frames, and crossfades audio without losing duration', () => {
     const { filter, durationMs } = exportPlan(withDefaults({ sections: [{ sourceId: 'main', clips: [{ startMs: 0, endMs: 1010 }, { startMs: 2000, endMs: 3000 }] }], overlays: [] }), sources, new Map())
-    expect(filter).toContain("select='gte(t,-0.016667)*lt(t,0.983333)+gte(t,1.983333)*lt(t,2.983333)'")
+    expect(filter).toContain("select='(gte(t,-0.016667)*lt(t,0.983333)+gte(t,1.983333)*lt(t,2.983333))'")
     expect(filter).toContain('[s0as0]atrim=start=0.000000:end=1.012000')
     expect(filter).toContain('[s0a0][s0a1]acrossfade=d=0.012')
     expect(durationMs).toBeCloseTo(2000, 6)
   })
 
-  it('joins sections into the first frame size, filling silence for a recording without audio', () => {
+  it('joins sections into the first frame size, each recording filling it, with silence for a recording without audio', () => {
     const { inputs, filter } = exportPlan(withDefaults({ sections: [{ sourceId: 'main', clips: [{ startMs: 0, endMs: 1000 }] }, { sourceId: 'cta', clips: [{ startMs: 0, endMs: 500 }] }], overlays: [] }), sources, new Map())
     expect(inputs).toEqual([['-i', '/m.mp4'], ['-i', '/c.mp4']])
     expect(filter).toContain('[1:v]fps=30/1,')
-    expect(filter).toContain('scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920')
+    expect(filter).toContain('crop=1080:1920:0:0,scale=1080:1920,pad=1080:1920:0:0:black,setsar=1,format=yuv420p[v0]')
+    // The 16:9 call to action fills the 9:16 frame: its center 608 columns, scaled up.
+    expect(filter).toContain('crop=608:1080:656:0,scale=1080:1920,pad=1080:1920:0:0:black,setsar=1,format=yuv420p[v1]')
     expect(filter).toContain('anullsrc=r=48000:cl=stereo,atrim=duration=0.500000[a1]')
     expect(filter).toContain('[v0][a0][v1][a1]concat=n=2:v=1:a=1[base][a]')
+  })
+
+  it('frames a pillarboxed recording without its bars, and renders a video moved off the frame as black', () => {
+    const obs = new Map<string, RenderSource>([['obs', { filePath: '/obs.mp4', kind: 'video', probe: { ...probe, width: 1920, height: 1080, picture: { x: 656, y: 0, w: 608, h: 1080 } } }]])
+    const clips = [{ startMs: 0, endMs: 1000 }]
+    expect(exportPlan(withDefaults({ sections: [{ sourceId: 'obs', clips }], overlays: [] }), obs, new Map()).filter)
+      .toContain('crop=608:1080:656:0,scale=1080:1920,pad=1080:1920:0:0:black')
+    const away = withDefaults({ sections: [{ sourceId: 'obs', clips }], overlays: [], frame: { aspect: '16:9', video: { x: 2, y: 0, w: 1 } } })
+    expect(exportPlan(away, obs, new Map()).filter).toContain('scale=1920:1080,drawbox=c=black:t=fill')
   })
 
   it('draws media and text overlays on top only while they are on screen', () => {
@@ -53,9 +64,22 @@ describe('export plan', () => {
     const { inputs, filter } = exportPlan(withDefaults({ sections: [{ sourceId: 'main', clips: [{ startMs: 0, endMs: 2000 }] }], overlays }), sources, new Map([['t', '/t.png']]))
     expect(inputs.slice(1)).toEqual([['-i', '/c.mp4'], ['-loop', '1', '-t', '0.800000', '-i', '/t.png']])
     expect(filter).toContain('[1:v]trim=start=2.000000:duration=1.000000,scale=540:-2,format=yuva420p,setpts=PTS-STARTPTS+0.500000/TB[o0]')
-    expect(filter).toContain("[base][o0]overlay=x=540:y=480:eof_action=pass:enable='between(t,0.500000,1.500000)'[ov0]")
+    expect(filter).toContain("[base][o0]overlay=x=540:y=480:eof_action=repeat:enable='between(t,0.500000,1.500000)'[ov0]")
     expect(filter).toContain('[ov0][o1]overlay=x=0:y=0')
     expect(() => exportPlan(withDefaults({ sections: [{ sourceId: 'main', clips: [{ startMs: 0, endMs: 2000 }] }], overlays }), sources, new Map())).toThrow(/rendered image/)
+  })
+
+  it('plays a sped-up overlay through more of its source in the same screen time', () => {
+    const overlays = [{ id: 'b', atMs: 500, durationMs: 1000, box: { x: 0.5, y: 0.25, w: 0.5 }, content: { kind: 'media' as const, sourceId: 'cta', offsetMs: 2000, speed: 4 } }]
+    const { filter } = exportPlan(withDefaults({ sections: [{ sourceId: 'main', clips: [{ startMs: 0, endMs: 2000 }] }], overlays }), sources, new Map())
+    expect(filter).toContain('[1:v]trim=start=2.000000:duration=4.000000,scale=540:-2,format=yuva420p,setpts=(PTS-STARTPTS)/4+0.500000/TB[o0]')
+  })
+
+  it('reads transparent WebM overlays with libvpx so their alpha survives', () => {
+    const withRail = new Map([...sources, ['rail', { filePath: '/rail.webm', kind: 'video' as const, probe }]])
+    const overlays = [{ id: 'r', atMs: 0, durationMs: 1000, box: { x: 0, y: 0, w: 1 }, content: { kind: 'media' as const, sourceId: 'rail', offsetMs: 0 } }]
+    const { inputs } = exportPlan(withDefaults({ sections: [{ sourceId: 'main', clips: [{ startMs: 0, endMs: 2000 }] }], overlays }), withRail, new Map())
+    expect(inputs[1]).toEqual(['-c:v', 'libvpx-vp9', '-i', '/rail.webm'])
   })
 })
 

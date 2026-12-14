@@ -5,8 +5,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { ReviewError } from '../shared/domain.ts'
-import { captionCues, type Cue, type Edit, type Source, type SourceKind } from '../shared/edit.ts'
-import type { Clip, Job, Peaks, Probe, Word } from '../shared/edl.ts'
+import { canvasSize, captionCues, evenPx, placement, videoBox, type Cue, type Edit, type Frame, type Source, type SourceKind } from '../shared/edit.ts'
+import type { Clip, Job, Peaks, Probe, Rect, Word } from '../shared/edl.ts'
 
 const run = promisify(execFile)
 // A disfluent, punctuated prompt keeps whisper verbatim (false starts, repeats) while restoring casing and punctuation.
@@ -14,7 +14,7 @@ const WHISPER_PROMPT = 'Um, so, uh, I- I think, like, the the thing is... Yeah. 
 
 
 // Bump the version when Probe gains fields, so older cached probes are re-read.
-const PROBE_CACHE = 'probe-v2.json'
+export const PROBE_CACHE = 'probe-v3.json'
 const PEAKS_PER_SECOND = 100
 const PEAK_SAMPLE_RATE = 8000
 // Overlap at each join; the outgoing clip's audio runs this much long so the crossfade costs no duration.
@@ -30,6 +30,25 @@ export function assertMedia(file: string): void {
   let streams = ''
   try { streams = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', file], { encoding: 'utf8' }) } catch { /* reported below */ }
   if (!streams.split('\n').includes('video')) throw new ReviewError(`${file} is not a video or image ffprobe can read`, 422)
+}
+
+// The picture inside black bars (an OBS canvas around a phone-shaped camera, say), from cropdetect at three moments. Their union
+// is kept, so one dark frame cannot crop real picture away. Undefined when the whole frame is picture or detection fails.
+async function detectPicture(file: string, probe: Probe): Promise<Rect | undefined> {
+  const rects: Rect[] = []
+  for (const at of [0.2, 0.5, 0.8]) {
+    try {
+      const { stderr } = await run('ffmpeg', ['-hide_banner', '-ss', ((probe.durationMs * at) / 1000).toFixed(3), '-i', file, '-frames:v', '8', '-an', '-vf', 'cropdetect=limit=24:round=2:reset=0', '-f', 'null', '-'])
+      const m = [...stderr.matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)].at(-1)
+      if (m) rects.push({ w: Number(m[1]), h: Number(m[2]), x: Number(m[3]), y: Number(m[4]) })
+    } catch { /* an unreadable moment just doesn't vote */ }
+  }
+  if (rects.length === 0) return undefined
+  const x = Math.min(...rects.map((r) => r.x)), y = Math.min(...rects.map((r) => r.y))
+  const w = Math.max(...rects.map((r) => r.x + r.w)) - x, h = Math.max(...rects.map((r) => r.y + r.h)) - y
+  // Bars thinner than 2% are noise; a picture under a fifth of the frame is more likely a dark shot than bars.
+  if (w * h < probe.width * probe.height * 0.2 || (w > probe.width * 0.98 && h > probe.height * 0.98)) return undefined
+  return { x, y, w, h }
 }
 
 // The server runs on Thomas's Mac, so it can show Finder's own picker and get back a real path; a browser file input only gives bytes.
@@ -93,21 +112,28 @@ function snap(ms: number, probe: Probe): number {
 export type RenderSource = Readonly<{ filePath: string; kind: SourceKind; probe: Probe }>
 export type ExportPlan = Readonly<{ inputs: readonly (readonly string[])[]; filter: string; durationMs: number }>
 
-const even = (n: number) => Math.max(2, Math.round(n / 2) * 2)
 const s6 = (ms: number) => (ms / 1000).toFixed(6)
 
 // One script section: whole frames on the source's constant-rate grid, scaled into the output frame, with per-clip audio
 // crossfaded so joins never click. Returns the section's length after snapping.
-function sectionGraph(lines: string[], input: number, clips: readonly Clip[], probe: Probe, out: Probe): number {
+function sectionGraph(lines: string[], input: number, clips: readonly Clip[], probe: Probe, out: Probe, frame: Frame, canvas: { width: number; height: number }): number {
   const frameS = probe.fpsDen / probe.fpsNum
   const spans = clips.map((c) => [snap(c.startMs, probe) / 1000, snap(c.endMs, probe) / 1000] as const).filter(([s, e]) => e > s)
   if (spans.length === 0) throw new ReviewError('nothing left to export')
   const eps = frameS / 2
-  const select = spans.map(([s, e]) => `gte(t,${(s - eps).toFixed(6)})*lt(t,${(e - eps).toFixed(6)})`).join('+')
-  const W = even(out.width)
-  const H = even(out.height)
+  // ffmpeg's expression parser fails (ENOMEM) past ~95 terms in one flat sum, so the terms are summed as a balanced tree.
+  const sum = (terms: readonly string[]): string =>
+    terms.length === 1 ? terms[0]! : `(${sum(terms.slice(0, terms.length >> 1))}+${sum(terms.slice(terms.length >> 1))})`
+  const select = sum(spans.map(([s, e]) => `gte(t,${(s - eps).toFixed(6)})*lt(t,${(e - eps).toFixed(6)})`))
+  const W = evenPx(canvas.width)
+  const H = evenPx(canvas.height)
   const refps = probe.fpsNum * out.fpsDen === out.fpsNum * probe.fpsDen ? '' : `,fps=${out.fpsNum}/${out.fpsDen}`
-  lines.push(`[${input}:v]fps=${probe.fpsNum}/${probe.fpsDen},select='${select}',setpts=N/FRAME_RATE/TB${refps},scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v${input}]`)
+  // Only the part of the recording that shows is cropped and scaled, then padded onto the black canvas where the preview puts it.
+  const place = placement(videoBox(frame, canvas, probe), { width: W, height: H }, probe)
+  const layout = place
+    ? `crop=${place.crop.w}:${place.crop.h}:${place.crop.x}:${place.crop.y},scale=${place.at.w}:${place.at.h},pad=${W}:${H}:${place.at.x}:${place.at.y}:black`
+    : `scale=${W}:${H},drawbox=c=black:t=fill`
+  lines.push(`[${input}:v]fps=${probe.fpsNum}/${probe.fpsDen},select='${select}',setpts=N/FRAME_RATE/TB${refps},${layout},setsar=1,format=yuv420p[v${input}]`)
   const lengthS = spans.reduce((sum, [s, e]) => sum + e - s, 0)
   const tag = `s${input}`
   if (!probe.hasAudio) {
@@ -146,7 +172,7 @@ export function captionPlaylist(cues: readonly Cue[], durationMs: number, cueFil
   return lines.join('\n') + '\n'
 }
 
-// The output takes the first section's frame size and rate. Sections play in order; overlays draw on top in list order.
+// The output takes the edit's frame (see canvasSize) and the first section's rate. Sections play in order; overlays draw on top in list order.
 export function exportPlan(edit: Edit, sources: ReadonlyMap<string, RenderSource>, textImages: ReadonlyMap<string, string>, captionPlaylistFile: string | null = null): ExportPlan {
   const source = (id: string) => {
     const found = sources.get(id)
@@ -155,36 +181,42 @@ export function exportPlan(edit: Edit, sources: ReadonlyMap<string, RenderSource
   }
   if (edit.sections.length === 0) throw new ReviewError('nothing left to export')
   const out = source(edit.sections[0]!.sourceId).probe
-  const W = even(out.width)
-  const H = even(out.height)
+  const canvas = canvasSize(edit.frame, out)
+  const W = evenPx(canvas.width)
+  const H = evenPx(canvas.height)
   const inputs: string[][] = []
   const lines: string[] = []
   let durationMs = 0
   for (const section of edit.sections) {
     const { filePath, probe } = source(section.sourceId)
-    durationMs += sectionGraph(lines, inputs.push(['-i', filePath]) - 1, section.clips, probe, out)
+    durationMs += sectionGraph(lines, inputs.push(['-i', filePath]) - 1, section.clips, probe, out, edit.frame, canvas)
   }
   const n = edit.sections.length
   lines.push(`${edit.sections.map((_, i) => `[v${i}][a${i}]`).join('')}concat=n=${n}:v=1:a=1[base][a]`)
   let base = 'base'
   edit.overlays.forEach((overlay, j) => {
-    const width = even(overlay.box.w * W)
+    const width = evenPx(overlay.box.w * W)
     const at = s6(overlay.atMs)
     const media = overlay.content.kind === 'media' ? source(overlay.content.sourceId) : null
     const still = media ? (media.kind === 'image' ? media.filePath : null) : textImages.get(overlay.id)
     if (still === undefined) throw new ReviewError('text overlays need their rendered image; export from the editor', 422)
-    const input = still ? inputs.push(['-loop', '1', '-t', s6(overlay.durationMs), '-i', still]) - 1 : inputs.push(['-i', media!.filePath]) - 1
-    const trim = still || overlay.content.kind !== 'media' ? '' : `trim=start=${s6(overlay.content.offsetMs)}:duration=${s6(overlay.durationMs)},`
-    const chain = `${trim}scale=${width}:-2`
-    lines.push(`[${input}:v]${chain},format=yuva420p,setpts=PTS-STARTPTS+${at}/TB[o${j}]`)
+    const input = still ? inputs.push(['-loop', '1', '-t', s6(overlay.durationMs), '-i', still]) - 1
+      // ffmpeg's native VP9 decoder drops alpha; libvpx keeps it, so transparent WebM graphics stay transparent.
+      : inputs.push([...(/\.webm$/i.test(media!.filePath) ? ['-c:v', 'libvpx-vp9'] : []), '-i', media!.filePath]) - 1
+    const speed = overlay.content.kind === 'media' ? overlay.content.speed ?? 1 : 1
+    const trim = still || overlay.content.kind !== 'media' ? '' : `trim=start=${s6(overlay.content.offsetMs)}:duration=${s6(overlay.durationMs * speed)},`
+    const pts = speed === 1 ? 'PTS-STARTPTS' : `(PTS-STARTPTS)/${speed}`
+    lines.push(`[${input}:v]${trim}scale=${width}:-2,format=yuva420p,setpts=${pts}+${at}/TB[o${j}]`)
     const next = j === edit.overlays.length - 1 && !captionPlaylistFile ? 'v' : `ov${j}`
-    lines.push(`[${base}][o${j}]overlay=x=${Math.round(overlay.box.x * W)}:y=${Math.round(overlay.box.y * H)}:eof_action=pass:enable='between(t,${at},${s6(overlay.atMs + overlay.durationMs)})'[${next}]`)
+    // repeat, not pass: an overlay's input can end a frame or two before its window does (25fps stills, off-grid cue times),
+    // which flashed the graphic off between back-to-back states. `enable` alone decides when it shows.
+    lines.push(`[${base}][o${j}]overlay=x=${Math.round(overlay.box.x * W)}:y=${Math.round(overlay.box.y * H)}:eof_action=repeat:enable='between(t,${at},${s6(overlay.atMs + overlay.durationMs)})'[${next}]`)
     base = next
   })
   // Captions draw last, above every overlay.
   if (captionPlaylistFile) {
     const input = inputs.push(['-f', 'concat', '-safe', '0', '-i', captionPlaylistFile]) - 1
-    lines.push(`[${input}:v]scale=${even(edit.captions.box.w * W)}:-2,format=yuva420p,setpts=PTS-STARTPTS[cap]`)
+    lines.push(`[${input}:v]scale=${evenPx(edit.captions.box.w * W)}:-2,format=yuva420p,setpts=PTS-STARTPTS[cap]`)
     lines.push(`[${base}][cap]overlay=x=${Math.round(edit.captions.box.x * W)}:y=${Math.round(edit.captions.box.y * H)}:eof_action=pass[v]`)
     base = 'v'
   }
@@ -259,8 +291,10 @@ export function createMedia(root: string) {
       hasAudio: info.streams.some((s) => s.codec_type === 'audio'),
       width: (turned ? video.height : video.width) ?? 1080, height: (turned ? video.width : video.height) ?? 1920,
     }
-    writeFileSync(path, JSON.stringify(result))
-    return result
+    const picture = result.durationMs > 0 ? await detectPicture(file, result) : undefined
+    const final = picture ? { ...result, picture } : result
+    writeFileSync(path, JSON.stringify(final))
+    return final
   }
 
   function transcribe(file: string): Job<Word[]> {

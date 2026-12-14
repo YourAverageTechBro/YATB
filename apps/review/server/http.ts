@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { createReadStream, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createReadStream, createWriteStream, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { basename, extname, join } from 'node:path'
-import { ReviewError, parseSlug, parseStatus, slugFromTitle, type Draft } from '../shared/domain.ts'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { MAX_ATTACHMENT_BYTES, ReviewError, parseAttachmentName, parseSlug, parseStatus, slugFromTitle, type Attachment, type Draft } from '../shared/domain.ts'
 import { parseEdit, positionAt, totalMs, withDefaults, type Edit, type EditRevision, type Source } from '../shared/edit.ts'
 import { fullClip, type ExportJob, type Job, type Peaks, type Probe, type Word } from '../shared/edl.ts'
 import { assertMedia, captionPlaylist, pickVideo, editCues, exportDir, exportPlan, type Media, type RenderSource } from './media.ts'
@@ -61,12 +63,12 @@ export function parseRange(header: string | undefined, size: number): { start: n
 }
 
 // The path comes only from a DB row, never from the request.
-function serveMedia(filePath: string | undefined, req: IncomingMessage, res: ServerResponse): void {
+function serveMedia(filePath: string | undefined, req: IncomingMessage, res: ServerResponse, type?: string): void {
   let size = -1
   try { if (filePath) size = statSync(filePath).size } catch { /* missing file is a 404 */ }
   if (!filePath || size < 0) return void sendJson(res, 404, { error: 'media file not found' })
 
-  const headers = { 'content-type': MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream', 'accept-ranges': 'bytes', 'cache-control': 'no-store' }
+  const headers = { 'content-type': type ?? MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream', 'accept-ranges': 'bytes', 'cache-control': 'no-store' }
   const range = parseRange(req.headers.range, size)
   if (range === null) return void res.writeHead(416, { ...headers, 'content-range': `bytes */${size}` }).end()
   const [status, start, end] = range ? [206, range.start, range.end] : [200, 0, size - 1]
@@ -76,6 +78,37 @@ function serveMedia(filePath: string | undefined, req: IncomingMessage, res: Ser
   stream.on('error', () => res.destroy())
   res.on('close', () => stream.destroy())
   stream.pipe(res)
+}
+
+// The body is the file's raw bytes and x-filename its name. The custom header forces a CORS preflight, so other sites can't post files here.
+async function saveAttachment(context: Context, commentId: string, req: IncomingMessage): Promise<Attachment> {
+  const header = req.headers['x-filename']
+  let raw: string | undefined
+  try { raw = typeof header === 'string' ? decodeURIComponent(header) : undefined } catch { /* reported below */ }
+  if (raw === undefined) throw new ReviewError('x-filename header must name the file')
+  const { name, mime } = parseAttachmentName(raw)
+  const tooBig = () => new ReviewError('attachment is larger than 4 GB', 413)
+  if (Number(req.headers['content-length']) > MAX_ATTACHMENT_BYTES) throw tooBig()
+  const comment = context.store.findComment(commentId)
+  const id = randomUUID()
+  const dir = join(context.root, 'attachments', id)
+  const filePath = join(dir, name)
+  mkdirSync(dir, { recursive: true })
+  let sizeBytes = 0
+  const count = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      sizeBytes += chunk.length
+      done(sizeBytes > MAX_ATTACHMENT_BYTES ? tooBig() : null, chunk)
+    },
+  })
+  try {
+    await pipeline(req, count, createWriteStream(filePath))
+    if (sizeBytes === 0) throw new ReviewError('attachment is empty')
+    return context.store.addAttachment({ id, commentId: comment.id, name, mime, sizeBytes, filePath })
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true })
+    throw error
+  }
 }
 
 // The browser names files by absolute path on this Mac; refuse anything that is not a readable video or image before it is stored.
@@ -215,6 +248,7 @@ async function route(context: Context, req: IncomingMessage, res: ServerResponse
     const version = Number(query.get('v'))
     return sendJson(res, 200, await editorPayload(context, m[1]!, query.has('v') && Number.isInteger(version) ? version : undefined))
   }
+  if (method === 'GET' && (m = /^\/api\/projects\/([^/]+)\/edits$/.exec(path))) return sendJson(res, 200, store.getEdit(requireProject(store, m[1]!).project.slug) ?? null)
   if (method === 'POST' && (m = /^\/api\/projects\/([^/]+)\/edits$/.exec(path))) {
     const project = requireProject(store, m[1]!)
     const edit = parseEdit((await readJson(req, 1024 * 1024)).edit, await sourceLimits(media, project.sources))
@@ -265,6 +299,7 @@ async function route(context: Context, req: IncomingMessage, res: ServerResponse
     const parentId = typeof body.parentId === 'string' ? body.parentId : null
     return sendJson(res, 201, store.addComment({ draftId: m[1]!, parentId, anchor: body.anchor, body: body.body, author: 'thomas' }))
   }
+  if (method === 'POST' && (m = /^\/api\/comments\/([^/]+)\/attachments$/.exec(path))) return sendJson(res, 201, await saveAttachment(context, m[1]!, req))
   if (method === 'PATCH' && (m = /^\/api\/comments\/([^/]+)$/.exec(path))) return sendJson(res, 200, store.editComment(m[1]!, (await readJson(req)).body))
   if (method === 'POST' && (m = /^\/api\/comments\/([^/]+)\/status$/.exec(path))) return sendJson(res, 200, store.setStatus(m[1]!, parseStatus((await readJson(req)).status)))
   if (method === 'DELETE' && (m = /^\/api\/comments\/([^/]+)$/.exec(path))) {
@@ -287,8 +322,12 @@ export function createMiddleware(store: Store, media: Media, root: string) {
   const context: Context = { store, media, root, jobs: new Map() }
   return (req: IncomingMessage, res: ServerResponse, next: Next): void => {
     const [path = '', search = ''] = (req.url ?? '').split('?')
-    const media = /^\/media\/(source\/)?([^/]+)$/.exec(path)
-    if (media && (req.method === 'GET' || req.method === 'HEAD')) return serveMedia(media[1] ? store.getSource(media[2]!)?.filePath : store.getDraft(media[2]!)?.filePath, req, res)
+    const media = /^\/media\/(?:(source|attachment)\/)?([^/]+)$/.exec(path)
+    if (media && (req.method === 'GET' || req.method === 'HEAD')) {
+      const id = media[2]!
+      if (media[1] === 'attachment') { const file = store.getAttachment(id); return serveMedia(file?.filePath, req, res, file?.mime) }
+      return serveMedia(media[1] ? store.getSource(id)?.filePath : store.getDraft(id)?.filePath, req, res)
+    }
     if (!path.startsWith('/api/')) return next()
     route(context, req, res, path, new URLSearchParams(search)).catch((error: unknown) => {
       const status = error instanceof ReviewError ? error.status : 500

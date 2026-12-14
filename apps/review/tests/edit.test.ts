@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  captionCues, correct, editedAt, insertSection, withDefaults, locate, moveSection, nextPlayable, parseEdit, placedClips, positionAt, totalMs, withClips, type Edit,
+  canvasSize, captionCues, correct, editedAt, placement, resizeVideo, videoBox, insertSection, withDefaults, locate, moveSection, nextPlayable, parseEdit, placedClips, positionAt, totalMs, withClips, type Edit,
 } from '../shared/edit.ts'
 
 // A 10s main recording cut to two clips, then a 4s call to action kept whole.
@@ -55,6 +55,13 @@ describe('parsing an edit from the browser', () => {
     expect(parsed.overlays[0]).toMatchObject({ durationMs: 1000 })
   })
 
+  it('speeds video overlays up, so they hold less screen time, and keeps 1x edits unchanged', () => {
+    const fast = parseEdit({ sections: [{ sourceId: 'main', clips: [{ startMs: 0, endMs: 1000 }] }], overlays: [{ ...overlay, content: { ...overlay.content, offsetMs: 0, speed: 8 } }] }, limits)
+    expect(fast.overlays[0]).toMatchObject({ durationMs: 500, content: { speed: 8 } })
+    const plain = parseEdit({ sections: [{ sourceId: 'main', clips: [{ startMs: 0, endMs: 1000 }] }], overlays: [{ ...overlay, content: { ...overlay.content, speed: 1 } }] }, limits)
+    expect(plain.overlays[0]!.content).not.toHaveProperty('speed')
+  })
+
   it('rejects foreign sources, image sections, empty edits, and bad overlays', () => {
     const clips = [{ startMs: 0, endMs: 1000 }]
     expect(() => parseEdit({ sections: [{ sourceId: 'elsewhere', clips }], overlays: [] }, limits)).toThrow(/video source of this project/)
@@ -100,5 +107,44 @@ describe('captions from the script', () => {
     expect(parseEdit({ sections: [{ sourceId: 'main', clips }], overlays: [] }, limits).captions.on).toBe(true)
     expect(() => parseEdit({ sections: [{ sourceId: 'main', clips }], overlays: [], corrections: { other: { 1: 'x' } } }, limits)).toThrow(/project sources/)
     expect(() => parseEdit({ sections: [{ sourceId: 'main', clips }], overlays: [], corrections: { main: { x: 'y' } } }, limits)).toThrow(/word index/)
+  })
+})
+
+describe('frame', () => {
+  const wide = { durationMs: 1000, fpsNum: 30, fpsDen: 1, hasAudio: true, width: 1920, height: 1080 }
+  const pillarboxed = { ...wide, picture: { x: 656, y: 0, w: 608, h: 1080 } }
+
+  it('keeps a full-frame recording at its own size and drops black bars from a pillarboxed one', () => {
+    expect(canvasSize({ aspect: 'auto', video: null }, wide)).toEqual({ width: 1920, height: 1080 })
+    expect(canvasSize({ aspect: 'auto', video: null }, pillarboxed)).toEqual({ width: 1080, height: 1920 })
+    expect(canvasSize({ aspect: '9:16', video: null }, wide)).toEqual({ width: 1080, height: 1920 })
+    expect(canvasSize({ aspect: '1:1', video: null }, wide)).toEqual({ width: 1080, height: 1080 })
+  })
+
+  it('fills the frame with the picture, centered, and crops only what shows', () => {
+    const canvas = { width: 1080, height: 1920 }
+    const box = videoBox({ aspect: '9:16', video: null }, canvas, pillarboxed)
+    expect(placement(box, canvas, pillarboxed)).toEqual({ crop: { x: 656, y: 0, w: 608, h: 1080 }, at: { x: 0, y: 0, w: 1080, h: 1920 } })
+    // Shrunk to half width at the top left, the whole recording shows in the top-left quarter of the width.
+    expect(placement({ x: 0, y: 0, w: 0.5 }, canvas, wide)).toEqual({ crop: { x: 0, y: 0, w: 1920, h: 1080 }, at: { x: 0, y: 0, w: 540, h: 304 } })
+    expect(placement({ x: 1.5, y: 0, w: 0.5 }, canvas, wide)).toBeNull()
+  })
+
+  it('zooms about the center', () => {
+    const canvas = { width: 1080, height: 1920 }
+    const box = { x: 0, y: 0.4, w: 1 }
+    const zoomed = resizeVideo(box, 2, canvas, wide)
+    const center = (b: typeof box) => [b.x + b.w / 2, b.y + (b.w * 1080 * 1080) / 1920 / 1920 / 2]
+    expect(center(zoomed)[0]).toBeCloseTo(center(box)[0]!, 9)
+    expect(center(zoomed)[1]).toBeCloseTo(center(box)[1]!, 9)
+    expect(resizeVideo(box, 99, canvas, wide).w).toBe(4)
+  })
+
+  it('reads the frame from saved edits, defaulting older ones, and refuses an unknown shape', () => {
+    const limits = new Map([['main', { kind: 'video' as const, durationMs: 10_000 }]])
+    const sections = [{ sourceId: 'main', clips: [{ startMs: 0, endMs: 1000 }] }]
+    expect(parseEdit({ sections, overlays: [] }, limits).frame).toEqual({ aspect: 'auto', video: null })
+    expect(parseEdit({ sections, overlays: [], frame: { aspect: '9:16', video: { x: -1, y: 0, w: 3 } } }, limits).frame).toEqual({ aspect: '9:16', video: { x: -1, y: 0, w: 3 } })
+    expect(() => parseEdit({ sections, overlays: [], frame: { aspect: '4:3', video: null } }, limits)).toThrow(/frame.aspect/)
   })
 })

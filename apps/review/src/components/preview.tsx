@@ -1,5 +1,5 @@
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
-import { activeOverlays, editedAt, nextPlayable, type Box, type Cue, type Edit, type Overlay, type Pos } from '../../shared/edit.ts'
+import { activeOverlays, canvasSize, editedAt, nextPlayable, videoBox, type Box, type Cue, type Edit, type Overlay, type Pos } from '../../shared/edit.ts'
 import { clipIndexAt, playableSource } from '../../shared/edl.ts'
 import type { SourceInfo } from '../api.ts'
 import { captionImage, textImage } from '../text-image.ts'
@@ -18,14 +18,14 @@ type Props = Readonly<{
   onSelectOverlay: (id: string | null) => void
   onOverlayBox: (id: string, box: Box) => void
 }>
-type BoxDrag = Readonly<{ id: string; mode: 'move' | 'resize'; startX: number; startY: number; from: Box; box: Box }>
+type BoxDrag = Readonly<{ id: string; mode: 'move' | 'resize'; startX: number; startY: number; from: Box; box: Box; moved: boolean }>
 
 // Seek a little before a clip ends, so the frame after a cut point is never shown.
 const LOOKAHEAD_MS = 20
 
 export function outputFrame(edit: Edit, sources: ReadonlyMap<string, SourceInfo>): { width: number; height: number } {
   const probe = sources.get(edit.sections[0]?.sourceId ?? '')?.probe
-  return { width: probe?.width ?? 1080, height: probe?.height ?? 1920 }
+  return probe ? canvasSize(edit.frame, probe) : { width: 1080, height: 1920 }
 }
 
 export function overlayImage(overlay: Overlay, frameWidth: number): string | null {
@@ -34,6 +34,8 @@ export function overlayImage(overlay: Overlay, frameWidth: number): string | nul
 
 // Each recording in the script has its own <video>; playback hands off between them at section boundaries.
 export const CAPTIONS_ID = 'captions'
+// The recordings themselves, selectable like an overlay so they can be moved and resized on the frame.
+export const VIDEO_ID = 'video'
 
 export function Preview({ ref, edit, sources, pos, cues, playing, selectedOverlay, onPos, onPlaying, onSelectOverlay, onOverlayBox }: Props) {
   const box = useRef<HTMLDivElement>(null)
@@ -127,7 +129,10 @@ export function Preview({ ref, edit, sources, pos, cues, playing, selectedOverla
     for (const overlay of edit.overlays) {
       const media = overlayVideos.current.get(overlay.id)
       if (!media || overlay.content.kind !== 'media') continue
-      const want = (overlay.content.offsetMs + editedMs - overlay.atMs) / 1000
+      const speed = overlay.content.speed ?? 1
+      const want = (overlay.content.offsetMs + (editedMs - overlay.atMs) * speed) / 1000
+      // Browsers cap playbackRate at 16; past that the drift check below seeks to keep up.
+      if (media.playbackRate !== Math.min(speed, 16)) media.playbackRate = Math.min(speed, 16)
       if (Math.abs(media.currentTime - want) > (playing ? 0.3 : 0.04)) media.currentTime = want
       if (playing && media.paused) void media.play().catch(() => {})
       if (!playing && !media.paused) media.pause()
@@ -139,7 +144,7 @@ export function Preview({ ref, edit, sources, pos, cues, playing, selectedOverla
     event.stopPropagation()
     event.currentTarget.setPointerCapture(event.pointerId)
     onSelectOverlay(overlay.id)
-    setBoxDrag({ id: overlay.id, mode, startX: event.clientX, startY: event.clientY, from: overlay.box, box: overlay.box })
+    setBoxDrag({ id: overlay.id, mode, startX: event.clientX, startY: event.clientY, from: overlay.box, box: overlay.box, moved: false })
   }
 
   function moveBoxDrag(event: React.PointerEvent) {
@@ -148,11 +153,13 @@ export function Preview({ ref, edit, sources, pos, cues, playing, selectedOverla
     const dy = (event.clientY - boxDrag.startY) / stage.height
     const { from } = boxDrag
     const box = boxDrag.mode === 'move' ? { ...from, x: from.x + dx, y: from.y + dy } : { ...from, w: Math.max(0.05, Math.min(2, from.w + dx)) }
-    setBoxDrag({ ...boxDrag, box })
+    setBoxDrag({ ...boxDrag, box, moved: boxDrag.moved || Math.hypot(event.clientX - boxDrag.startX, event.clientY - boxDrag.startY) > 3 })
   }
 
   function endBoxDrag() {
-    if (boxDrag && JSON.stringify(boxDrag.box) !== JSON.stringify(boxDrag.from)) {
+    // A click on the video without a drag plays or pauses, as before it could be moved.
+    if (boxDrag?.id === VIDEO_ID && !boxDrag.moved) toggle()
+    if (boxDrag?.moved && JSON.stringify(boxDrag.box) !== JSON.stringify(boxDrag.from)) {
       const round = (n: number) => Math.round(n * 10_000) / 10_000
       onOverlayBox(boxDrag.id, { x: round(boxDrag.box.x), y: round(boxDrag.box.y), w: round(boxDrag.box.w) })
     }
@@ -162,12 +169,22 @@ export function Preview({ ref, edit, sources, pos, cues, playing, selectedOverla
   const visible = activeOverlays(edit, editedMs)
   const cue = edit.captions.on ? cues.find((c) => editedMs >= c.atMs && editedMs < c.endMs) : undefined
   const captionBox = boxDrag?.id === CAPTIONS_ID ? boxDrag.box : edit.captions.box
+  const placed = (probe: SourceInfo['probe']) => {
+    const b = boxDrag?.id === VIDEO_ID ? boxDrag.box : videoBox(edit.frame, frame, probe)
+    return { box: b, style: { left: b.x * stage.width, top: b.y * stage.height, width: b.w * stage.width, height: (b.w * stage.width * probe.height) / probe.width } }
+  }
+  const activeProbe = sources.get(activeId ?? '')?.probe
   return <div ref={box} className="ed-video">
     <div className="ed-stage" style={{ width: stage.width, height: stage.height }} onPointerDown={() => onSelectOverlay(null)}>
       {sectionIds.map((id) => <video key={id} ref={(el) => { if (el) videos.current.set(id, el); else videos.current.delete(id) }}
         src={`/media/source/${id}`} preload="auto" playsInline data-active={id === activeId || undefined} aria-hidden={id !== activeId}
-        onLoadedMetadata={(event) => { if (id === activeId) event.currentTarget.currentTime = posRef.current.sourceMs / 1000 }}
-        onClick={toggle} />)}
+        style={sources.get(id) ? placed(sources.get(id)!.probe).style : undefined}
+        onLoadedMetadata={(event) => { if (id === activeId) event.currentTarget.currentTime = posRef.current.sourceMs / 1000 }} />)}
+      {activeProbe && (() => {
+        const { box: b, style } = placed(activeProbe)
+        return <div className="ed-overlay ed-video-layer" data-on data-selected={selectedOverlay === VIDEO_ID || undefined} data-overlay={VIDEO_ID} aria-label="Video"
+          style={style} onPointerDown={(event) => startBoxDrag(event, { id: VIDEO_ID, box: b }, 'move')} onPointerMove={moveBoxDrag} onPointerUp={endBoxDrag} onPointerCancel={() => setBoxDrag(null)} />
+      })()}
       {edit.overlays.map((raw) => {
         const overlay = boxDrag?.id === raw.id ? { ...raw, box: boxDrag.box } : raw
         const on = visible.some((o) => o.id === raw.id)
