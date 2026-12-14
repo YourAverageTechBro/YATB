@@ -1,0 +1,88 @@
+$ npm run review -- source verify-cli-mxnnlnrs <fixture> --label "Main take"
+Added video source "Main take" to verify-cli-mxnnlnrs
+http://127.0.0.1:3012/#/p/verify-cli-mxnnlnrs/edit
+Transcribed 172 words. Ready to edit.
+
+$ npm run review -- script verify-cli-mxnnlnrs
+## section 0: Main take
+0:Hey, 1:welcome 2:back 3:to 4:the 5:channel.
+6:Today 7:I 8:want 9:to 10:walk 11:you 12:through 13:how 14:I 15:edit 16:videos 17:with 18:a 19:local 20:review 21:app.
+(1.2s)
+22:Um, 23:so, 24:the 25:first 26:thing 27:I 28:do 29:is 30:record 31:a 32:long 33:take.
+34:I 35:ramble 36:a 37:bit.
+38:I 39:repeat 40:myself.
+41:And 42:that 43:is 44:totally 45:fine.
+(1.4s)
+46:The 47:editor 48:shows 49:every 50:word 51:I 52:said, 53:and 54:I 55:can 56:cut 57:the 58:words 59:I 60:do 61:not 62:want.
+63:Cutting 64:a 65:word 66:removes 67:that 68:part 69:of 70:the 71:recording, 72:including 73:the 74:pause 75:after 76:it.
+77:Nothing 78:is 79:destroyed, 80:so 81:I 82:can 83:always 84:restore 85:it 86:later.
+(1.4s)
+87:Then 88:I 89:add 90:overlays, 91:like 92:a 93:title 94:card 95:or 96:a 97:product 98:icon, 99:and 100:I 101:place 102:them 103:on 104:the 105:frame.
+106:When 107:the 108:edit 109:looks 110:right, 111:I 112:export 113:a 114:new 115:version 116:and 117:leave 118:comments 119:on 120:it.
+(1.3s)
+121:Each 122:comment 123:can 124:now 125:carry 126:a 127:file, 128:like 129:a 130:screenshot, 131:a 132:PDF 133:brief, 134:or 135:a 136:reference 137:clip.
+138:Claude 139:reads 140:those 141:comments, 142:opens 143:the 144:files, 145:and 146:makes 147:the 148:next 149:pass.
+(1.4s)
+150:That 151:loop 152:is 153:the 154:whole 155:workflow.
+156:Record.
+157:Cut.
+158:Review.
+159:Repeat.
+160:Thanks 161:for 162:watching, 163:and 164:I 165:will 166:see 167:you 168:in 169:the 170:next 171:one.
+
+$ npm run review -- cut verify-cli-mxnnlnrs 3-5 10
+Cut 3-5 "to the channel.", 10-10 "walk"
+Saved r1, 60.7s
+http://127.0.0.1:3012/#/p/verify-cli-mxnnlnrs/edit
+
+$ npm run review -- edit verify-cli-mxnnlnrs
+{
+  "revision": 1,
+  "edit": {
+    "sections": [
+      {
+        "sourceId": "dd1fd2b4-2f0b-4c2e-9fa0-7ea35cfb1b73",
+        "clips": [
+          {
+            "startMs": 0,
+            "endMs": 920
+          },
+          {
+            "startMs": 1810,
+            "endMs": 2620
+          },
+          {
+            "startMs": 2910,
+            "endMs": 61896
+          }
+        ]
+      }
+    ],
+    "overlays": [],
+    "captions": {
+      "on": true,
+      "box": {
+        "x": 0.08,
+        "y": 0.7,
+        "w": 0.84
+      }
+    },
+    "corrections": {},
+    "frame": {
+      "aspect": "auto",
+      "video": null
+    }
+  }
+}
+
+$ npm run review -- cut verify-cli-mxnnlnrs 3-5 --restore
+Restored 3-5 "to the channel."
+Saved r2, 61.6s
+http://127.0.0.1:3012/#/p/verify-cli-mxnnlnrs/edit
+
+$ npm run review -- save-edit verify-cli-mxnnlnrs edit.json   # based on r1, project is at r2
+review: /var/folders/w6/hmns572x1hs3gkz_1g9jnz_40000gn/T/verify-cli-xuAA2y/edit.json was based on r1 but verify-cli-mxnnlnrs is at r2; run edit again and redo the change
+
+$ npm run review -- save-edit verify-cli-mxnnlnrs edit.json   # fresh
+Saved r3, 60.7s
+http://127.0.0.1:3012/#/p/verify-cli-mxnnlnrs/edit
