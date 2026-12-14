@@ -29,5 +29,5 @@ A project keeps its original recordings as sources. An edit is always made of th
 ## Gotchas
 
 - Text renders through a canvas in the browser, with the font size following the box width. The export burns in that same PNG, so text overlays cannot be exported from the CLI.
-- The output takes the first section's frame size and rate. Other recordings are letterboxed into it.
+- `frame` is the edit's output shape: `Frame` (`auto`, `9:16`, `16:9`, `1:1`). `auto` keeps a full-frame recording's size; for a recording inside black bars (probe `picture`, from `cropdetect` at three moments) it uses the picture's shape with a 1080 short side. By default each recording fills the frame, centered. Select `Video` on the preview to drag it, set `Video size`, or `Fill frame` to reset; the box is saved as `frame.video`. The rate is the first section's.
 - Overlays stay at their edited time. Cutting earlier material does not move them, unlike comment markers.
