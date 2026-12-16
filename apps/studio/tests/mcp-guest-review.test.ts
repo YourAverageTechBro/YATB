@@ -9,9 +9,8 @@ import {
   parseCreateGuestLinkInput,
   parseListVideoCommentsInput,
 } from '../src/domain/mcp-videos'
-import { isMcpScope } from '../src/domain/mcp-tokens'
-import { handleStudioMcp } from '../src/server/mcp.server'
-import { createMcpToken } from '../src/server/mcp-tokens.server'
+import { isMcpScope, type McpScope } from '../src/domain/mcp-tokens'
+import { handleStudioMcp, mcpAuthInfo } from '../src/server/mcp.server'
 import { d1, ids, migratedDatabase, seedDraft } from './support/draft-ai-db'
 
 const runtime = vi.hoisted(() => ({ env: {} as Record<string, unknown> }))
@@ -113,16 +112,14 @@ function seedComments(db: DatabaseSync) {
   })
 }
 
-async function mcpFetch(input: RequestInfo | URL, init?: RequestInit) {
-  const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init)
-  return handleStudioMcp(request)
-}
-
-async function withClient<T>(bearer: string, fn: (client: Client) => Promise<T>): Promise<T> {
+async function withClient<T>(scopes: readonly McpScope[], fn: (client: Client) => Promise<T>): Promise<T> {
+  const authInfo = mcpAuthInfo(ids.user, scopes)
   const client = new Client({ name: 'mcp-guest-review-test', version: '0' })
   const transport = new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
-    authProvider: { token: async () => bearer },
-    fetch: mcpFetch,
+    fetch: (input, init) => {
+      const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init)
+      return handleStudioMcp(request, authInfo)
+    },
   })
   await client.connect(transport)
   try {
@@ -138,8 +135,8 @@ function parseTool(result: { isError?: boolean; content?: Array<{ type: string; 
   return { isError: result.isError === true, body: JSON.parse(text) as Record<string, unknown> }
 }
 
-async function mint(scopes: string[]) {
-  return createMcpToken('test', scopes, ids.user)
+function mint(scopes: McpScope[]) {
+  return scopes
 }
 
 describe('MCP guest review parsing', () => {
@@ -170,7 +167,7 @@ describe('MCP guest review tools', () => {
       VALUES (?, 'Empty', 'short', 'organic', 'not-started', '{"type":"doc","content":[]}', 1, 1, 1)`).run(emptyVideoId)
     useEnv(db)
     const write = await mint(['videos:read', 'videos:write'])
-    const newest = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const newest = parseTool(await withClient(write, (client) => client.callTool({
       name: 'create_guest_link', arguments: { video_id: ids.video },
     })))
     expect(newest.isError).toBe(false)
@@ -187,33 +184,33 @@ describe('MCP guest review tools', () => {
     expect(newest.body.url).toBe(`${origin}/shared-reviews/${share.token}`)
     expect(newest.body.created_at).toEqual(expect.any(Number))
 
-    const video = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const video = parseTool(await withClient(write, (client) => client.callTool({
       name: 'get_video', arguments: { id: ids.video },
     })))
     const versions = video.body.draft_versions as Array<{ id: string; guest_url: string | null }>
     expect(versions.find((draft) => draft.id === draftV2)?.guest_url).toBe(newest.body.url)
     expect(versions.find((draft) => draft.id === ids.draft)?.guest_url).toBeNull()
 
-    const again = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const again = parseTool(await withClient(write, (client) => client.callTool({
       name: 'create_guest_link', arguments: { video_id: ids.video },
     })))
     expect(again.body.url).toBe(newest.body.url)
     expect(again.body.created_at).toBe(newest.body.created_at)
     expect(db.prepare('SELECT COUNT(*) AS count FROM draft_review_share').get()).toEqual({ count: 1 })
 
-    const explicit = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const explicit = parseTool(await withClient(write, (client) => client.callTool({
       name: 'create_guest_link', arguments: { video_id: ids.video, draft_id: ids.draft },
     })))
     expect(explicit.isError).toBe(false)
     expect(explicit.body).toMatchObject({ share_id: ids.draft, draft_id: ids.draft, draft_version: 1 })
     expect(explicit.body.url).not.toBe(newest.body.url)
 
-    const none = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const none = parseTool(await withClient(write, (client) => client.callTool({
       name: 'create_guest_link', arguments: { video_id: emptyVideoId },
     })))
     expect(none).toEqual({ isError: true, body: { error: 'Video has no drafts.' } })
 
-    const missing = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const missing = parseTool(await withClient(write, (client) => client.callTool({
       name: 'create_guest_link', arguments: { video_id: missingVideoId },
     })))
     expect(missing).toEqual({ isError: true, body: { error: 'Video not found.' } })
@@ -228,7 +225,7 @@ describe('MCP guest review tools', () => {
     useEnv(db)
     const write = await mint(['videos:read', 'videos:write'])
 
-    const all = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const all = parseTool(await withClient(write, (client) => client.callTool({
       name: 'list_video_comments', arguments: { video_id: ids.video },
     })))
     expect(all.isError).toBe(false)
@@ -254,19 +251,19 @@ describe('MCP guest review tools', () => {
     expect(comments[3]).toMatchObject({ parent_id: userCommentId, body: 'Will trim' })
     expect(comments[4]).toMatchObject({ draft_id: draftV2, draft_version: 2, body: 'On version two' })
 
-    const open = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const open = parseTool(await withClient(write, (client) => client.callTool({
       name: 'list_video_comments', arguments: { video_id: ids.video, include_resolved: false },
     })))
     expect((open.body.comments as Array<{ id: string }>).map((comment) => comment.id)).toEqual([
       guestCommentId, userCommentId, replyId, v2CommentId,
     ])
 
-    const one = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const one = parseTool(await withClient(write, (client) => client.callTool({
       name: 'list_video_comments', arguments: { video_id: ids.video, draft_id: draftV2 },
     })))
     expect((one.body.comments as Array<{ id: string }>).map((comment) => comment.id)).toEqual([v2CommentId])
 
-    const missing = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const missing = parseTool(await withClient(write, (client) => client.callTool({
       name: 'list_video_comments', arguments: { video_id: missingVideoId },
     })))
     expect(missing).toEqual({ isError: true, body: { error: 'Video not found.' } })
@@ -284,21 +281,21 @@ describe('MCP guest review tools', () => {
     expect(source).toMatch(/create_guest_link[\s\S]*isMcpScope\(scopes, 'videos:write'\)/)
     expect(source).toMatch(/list_video_comments[\s\S]*isMcpScope\(scopes, 'videos:read'\)/)
 
-    const deniedCreate = parseTool(await withClient(read.plaintext, (client) => client.callTool({
+    const deniedCreate = parseTool(await withClient(read, (client) => client.callTool({
       name: 'create_guest_link', arguments: { video_id: ids.video },
     })))
     expect(deniedCreate).toEqual({ isError: true, body: { error: 'Missing scope videos:write' } })
 
-    const deniedList = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const deniedList = parseTool(await withClient(write, (client) => client.callTool({
       name: 'list_video_comments', arguments: { video_id: ids.video },
     })))
     expect(deniedList).toEqual({ isError: true, body: { error: 'Missing scope videos:read' } })
 
-    const created = parseTool(await withClient(write.plaintext, (client) => client.callTool({
+    const created = parseTool(await withClient(write, (client) => client.callTool({
       name: 'create_guest_link', arguments: { video_id: ids.video },
     })))
     expect(created.isError).toBe(false)
-    const listed = parseTool(await withClient(read.plaintext, (client) => client.callTool({
+    const listed = parseTool(await withClient(read, (client) => client.callTool({
       name: 'list_video_comments', arguments: { video_id: ids.video },
     })))
     expect(listed.isError).toBe(false)

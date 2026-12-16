@@ -1,9 +1,9 @@
-import handler from '@tanstack/react-start/server-entry'
 import { cleanupExpiredMcpUploads, cleanupTombstonedVideos } from './server/media.server'
 import { consumeCompressionQueue, reconcileDerivatives } from './server/compression.server'
 import { consumeDraftAiQueue, reconcileDraftAiJobs } from './server/draft-ai.server'
 import { reconcileDraftStreams } from './server/stream.server'
 import { handleStudioMcp } from './server/mcp.server'
+import { studioOAuth } from './server/mcp-oauth'
 
 export { CompressionContainer } from './server/compression-container'
 
@@ -16,10 +16,10 @@ const QUEUE_CONSUMERS = new Map<string, QueueConsumer>([
 ])
 
 export default {
-  fetch(request) {
+  fetch(request, env, ctx) {
     const path = new URL(request.url).pathname
-    if (path === '/mcp' || path.startsWith('/mcp/media/')) return handleStudioMcp(request)
-    return handler.fetch(request)
+    if (path.startsWith('/mcp/media/')) return handleStudioMcp(request)
+    return studioOAuth(env).fetch(request, env, ctx)
   },
   async scheduled(_controller, env) {
     await Promise.all([
@@ -28,6 +28,7 @@ export default {
       reconcileDerivatives(env),
       reconcileDraftStreams(env),
       reconcileDraftAiJobs(env),
+      studioOAuth(env).purgeExpiredData(env),
     ])
   },
   queue(batch, env) {

@@ -41,7 +41,10 @@ describe('Studio authentication boundary', () => {
       token: undefined,
       verified: 1,
       error: undefined,
+      next: undefined,
     })
+    expect(parseAuthSearch({ next: '/authorize?client_id=x' }).next).toBe('/authorize?client_id=x')
+    expect(parseAuthSearch({ next: 'https://evil.example/authorize' }).next).toBeUndefined()
   })
 
   it('gives password reset state precedence over the verification confirmation', () => {

@@ -80,10 +80,8 @@ export type StudioSession = NonNullable<
   Awaited<ReturnType<ReturnType<typeof createAuth>['api']['getSession']>>
 >
 
-export async function getStudioSession(): Promise<StudioSession | null> {
-  const session = await createAuth().api.getSession({
-    headers: getRequestHeaders(),
-  })
+export async function getStudioSessionFrom(headers: Headers): Promise<StudioSession | null> {
+  const session = await createAuth().api.getSession({ headers })
   if (
     !session ||
     !sessionEmailAuthorized(
@@ -94,6 +92,10 @@ export async function getStudioSession(): Promise<StudioSession | null> {
     return null
   }
   return session
+}
+
+export async function getStudioSession(): Promise<StudioSession | null> {
+  return getStudioSessionFrom(getRequestHeaders())
 }
 
 export async function requireStudioSession(): Promise<StudioSession> {
