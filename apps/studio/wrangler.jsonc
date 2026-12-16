@@ -3,7 +3,7 @@
   "name": "yatb-studio",
   "account_id": "2a59d9e0842dc0b3d920f591fe82702c",
   "compatibility_date": "2026-09-12",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "main": "src/server.ts",
   "dev": { "port": 3001, "enable_containers": false },
   "workers_dev": true,
@@ -77,6 +77,12 @@
     "DRAFT_AI_MODE": "live",
     "CLOUDFLARE_ACCOUNT_ID": "2a59d9e0842dc0b3d920f591fe82702c"
   },
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "3112555967054e06bb4046fb4dc5d3b3"
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",

@@ -6,7 +6,6 @@ import {
   MCP_MEDIA_TTL_MS,
   MCP_SCOPES,
   isMcpScope,
-  parseBearerToken,
   signMcpMedia,
   verifyMcpMediaMac,
   type McpScope,
@@ -40,7 +39,6 @@ import {
 import { parsePostId, parsePostMediaId, parsePostStatus, type PostDraft, type PostStatus } from '#/domain/posts'
 import { emptyRichDocument, parseRichDocument } from './rich-document'
 import { getPostDraft, getPostMediaObject, listPostDrafts, recordStudioPosted } from './posts.server'
-import { resolveMcpBearer } from './mcp-tokens.server'
 import {
   finalizeVideoUpload,
   getDraftOriginal,
@@ -59,14 +57,13 @@ import {
 
 const bindings = env as Cloudflare.Env & { BETTER_AUTH_SECRET: string }
 
-function unauthorized(): Response {
-  return new Response('Unauthorized', {
-    status: 401,
-    headers: {
-      'Cache-Control': 'private, no-store, max-age=0',
-      'WWW-Authenticate': 'Bearer realm="YATB Studio", error="invalid_token"',
-    },
-  })
+export function mcpAuthInfo(userId: string, scopes: readonly McpScope[]): AuthInfo {
+  return {
+    token: 'test',
+    clientId: 'test',
+    scopes: [...scopes],
+    extra: { userId },
+  }
 }
 
 function jsonTool(value: unknown, isError = false) {
@@ -438,30 +435,13 @@ const mcpHandler = createMcpHandler((ctx) => {
   return server
 })
 
-function mcpOriginAllowed(request: Request): boolean {
+function mediaCors(request: Request, headers: Headers): Headers {
   const origin = request.headers.get('origin')
-  if (!origin) return true
-  try {
-    const url = new URL(origin)
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
-    if (url.hostname === 'localhost' || url.hostname === '127.0.0.1') return true
-    return origin === new URL(bindings.APP_ORIGIN).origin
-  } catch {
-    return false
+  if (origin) {
+    headers.set('Access-Control-Allow-Origin', origin)
+    headers.set('Vary', 'Origin')
   }
-}
-
-async function authorizeMcp(request: Request): Promise<AuthInfo | null> {
-  const plaintext = parseBearerToken(request.headers.get('authorization'))
-  if (!plaintext) return null
-  const token = await resolveMcpBearer(plaintext)
-  if (!token) return null
-  return {
-    token: token.id,
-    clientId: token.id,
-    scopes: [...token.scopes],
-    extra: { userId: token.userId },
-  }
+  return headers
 }
 
 async function handleMcpMedia(request: Request): Promise<Response> {
@@ -500,12 +480,12 @@ async function sendMcpObject(
   contentType: string,
   displayName: string,
 ): Promise<Response> {
-  const headers = new Headers({
+  const headers = mediaCors(request, new Headers({
     'Cache-Control': 'private, no-store, max-age=0',
     'Content-Type': contentType,
     'Content-Disposition': `inline; filename="${displayName.replace(/[^\x20-\x7e]/g, '_')}"`,
     'X-Content-Type-Options': 'nosniff',
-  })
+  }))
   if (request.method === 'HEAD') {
     const object = await bindings.MEDIA.head(objectKey)
     if (!object) return new Response('Not found.', { status: 404 })
@@ -516,9 +496,8 @@ async function sendMcpObject(
   return new Response(object.body, { status: 200, headers })
 }
 
-export async function handleStudioMcp(request: Request): Promise<Response> {
+export async function handleStudioMcp(request: Request, authInfo?: AuthInfo): Promise<Response> {
   const path = new URL(request.url).pathname
-  if (!mcpOriginAllowed(request)) return new Response('Forbidden', { status: 403 })
   if (path.startsWith('/mcp/media/')) {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('Method not allowed', { status: 405 })
@@ -526,17 +505,11 @@ export async function handleStudioMcp(request: Request): Promise<Response> {
     return handleMcpMedia(request)
   }
   if (path !== '/mcp') return new Response('Not found.', { status: 404 })
-  if (request.method === 'OPTIONS') {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        'Access-Control-Allow-Origin': request.headers.get('origin') ?? '*',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type, MCP-Protocol-Version',
-        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-      },
+  if (!authInfo) {
+    return new Response('Unauthorized', {
+      status: 401,
+      headers: { 'Cache-Control': 'private, no-store, max-age=0' },
     })
   }
-  const authInfo = await authorizeMcp(request)
-  if (!authInfo) return unauthorized()
   return mcpHandler.fetch(request, { authInfo })
 }

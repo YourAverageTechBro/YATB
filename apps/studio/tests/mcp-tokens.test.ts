@@ -5,9 +5,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { applyPosted } from '../src/domain/mcp-posts'
 import {
   isMcpScope,
-  parseBearerToken,
+  parseMcpGrantId,
   parseMcpScopes,
-  parseMcpTokenName,
   sha256Hex,
   signMcpMedia,
   verifyMcpMediaMac,
@@ -42,25 +41,16 @@ function draft(): PostDraft {
   })
 }
 
-describe('MCP token parsing', () => {
-  it('accepts a Bearer yst_ token and hashes with SHA-256', async () => {
-    const plaintext = `yst_${'ab'.repeat(32)}`
-    expect(parseBearerToken(`Bearer ${plaintext}`)).toBe(plaintext)
-    expect(parseBearerToken('Bearer not-a-token')).toBeNull()
-    expect(parseBearerToken(null)).toBeNull()
-    const hash = await sha256Hex(plaintext)
-    expect(hash).toHaveLength(64)
-    expect(hash).not.toBe(plaintext)
-  })
-
+describe('MCP scope parsing', () => {
   it('keeps named scopes and rejects an empty list', () => {
-    expect(parseMcpTokenName(' Poster bot ')).toBe('Poster bot')
     expect(parseMcpScopes(['posts:mark_posted', 'posts:read', 'posts:read'])).toEqual(['posts:read', 'posts:mark_posted'])
     expect(parseMcpScopes(['videos:write', 'videos:read'])).toEqual(['videos:read', 'videos:write'])
     expect(isMcpScope(['posts:read'], 'posts:mark_posted')).toBe(false)
     expect(isMcpScope(['videos:read'], 'videos:write')).toBe(false)
     expect(() => parseMcpScopes([])).toThrow(/at least one scope/)
     expect(() => parseMcpScopes(['posts:read', 'videos:admin'])).toThrow(/scope is invalid/)
+    expect(parseMcpGrantId('grant_abc-1')).toBe('grant_abc-1')
+    expect(() => parseMcpGrantId('../x')).toThrow(/Grant id/)
   })
 
   it('accepts a 15 minute media mac and rejects an expired one', async () => {
@@ -69,6 +59,7 @@ describe('MCP token parsing', () => {
     const mac = await signMcpMedia('secret', ids.post, exp)
     expect(await verifyMcpMediaMac('secret', ids.post, exp, mac, now)).toBe(true)
     expect(await verifyMcpMediaMac('secret', ids.post, exp, mac, exp + 1)).toBe(false)
+    expect(await sha256Hex('x')).toHaveLength(64)
   })
 })
 
@@ -102,25 +93,14 @@ describe('applyPosted', () => {
   })
 })
 
-describe('0015_mcp_access_tokens.sql', () => {
-  it('stores a hash, not the plaintext token', () => {
+describe('0018_drop_mcp_access_tokens.sql', () => {
+  it('drops the hashed yst_ token table', () => {
     const db = new DatabaseSync(':memory:')
     db.exec('PRAGMA foreign_keys = ON;')
     db.exec(readFileSync(resolve(process.cwd(), 'migrations/0001_auth.sql'), 'utf8'))
     db.exec(readFileSync(resolve(process.cwd(), 'migrations/0015_mcp_access_tokens.sql'), 'utf8'))
-    db.prepare('INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, ?, ?, 1, 1, 1)')
-      .run(ids.user, 'T', 'dohyun@youraveragetechbro.com')
-    db.prepare(`INSERT INTO mcp_access_token (
-      id, name, token_hash, scopes_json, created_by_user_id, created_at, last_used_at, revoked_at
-    ) VALUES (?, 'bot', ?, ?, ?, 1, NULL, NULL)`).run(
-      ids.draft,
-      'a'.repeat(64),
-      JSON.stringify(['posts:read']),
-      ids.user,
-    )
-    const row = db.prepare('SELECT token_hash, scopes_json FROM mcp_access_token').get() as { token_hash: string; scopes_json: string }
-    expect(row.token_hash).toHaveLength(64)
-    expect(row.token_hash.startsWith('yst_')).toBe(false)
-    expect(JSON.parse(row.scopes_json)).toEqual(['posts:read'])
+    db.exec(readFileSync(resolve(process.cwd(), 'migrations/0018_drop_mcp_access_tokens.sql'), 'utf8'))
+    const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mcp_access_token'").get()
+    expect(row).toBeUndefined()
   })
 })

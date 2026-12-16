@@ -6,6 +6,14 @@ export type AuthSearch = {
   token?: string
   verified?: 1
   error?: string
+  next?: string
+}
+
+export function parseAuthorizeNext(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 4000) return undefined
+  if (!value.startsWith('/authorize')) return undefined
+  if (value.includes('\\') || value.includes('//') || value.includes('\n') || value.includes('\r')) return undefined
+  return value
 }
 
 export function parseAuthSearch(search: Record<string, unknown>): AuthSearch {
@@ -13,6 +21,7 @@ export function parseAuthSearch(search: Record<string, unknown>): AuthSearch {
     token: typeof search.token === 'string' ? search.token : undefined,
     verified: search.verified === '1' || search.verified === 1 ? 1 : undefined,
     error: typeof search.error === 'string' ? search.error : undefined,
+    next: parseAuthorizeNext(search.next),
   }
 }
 

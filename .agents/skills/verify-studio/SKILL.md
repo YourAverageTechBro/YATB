@@ -30,7 +30,8 @@ Run `.agents/skills/verify-studio/scripts/doctor.sh`. It passes only when the
 login page returns `200`, the private `/videos` and `/posts` routes redirect to
 `/`, the raw video and post media routes return `401` with
 `Cache-Control: private, no-store, max-age=0`, and `POST /mcp` without a bearer
-token returns `401`.
+token returns `401` with a `resource_metadata` challenge. A `yst_` bearer also
+returns `401`.
 
 ## Drive
 
@@ -75,9 +76,9 @@ accessibility tree before each action. Use these stable accessible names:
 - `Compare versions`, `Compare drafts`, `Left draft`, and `Right draft` identify the two-version comparison.
 - `Start seconds`, `End seconds`, and `Use playhead` create timestamp ranges; comment timestamp buttons seek the active player.
 - `Edit comment`, `Save comment`, and `Delete comment` identify review mutations.
-- `Settings` opens token management. `Token name`, `Create token`, `posts:read`,
-  `posts:mark_posted`, `videos:read`, `videos:write`, `Copy this token now`,
-  `New access token`, `Copy token`, and `Revoke` manage MCP bearer tokens.
+- `Settings` opens connected MCP apps. `Connected apps` and `Revoke` manage OAuth grants.
+  Consent uses `Allow`, `Deny`, and scope names `posts:read`, `posts:mark_posted`,
+  `videos:read`, and `videos:write`.
 - `Color theme` selects `System`, `Light`, or `Dark` on public and private pages.
 - `Toggle menu` opens Web's mobile navigation; `Frequently Asked Questions`
   contains the Web accordion.
@@ -196,17 +197,24 @@ Cloudflare resources and signed-out boundary without changing either:
 apps/studio/scripts/audit-production.sh
 ```
 
-Exercise the Posts MCP server with a Settings-minted token (never write the
+Exercise MCP OAuth discovery, consent, tokens, tools, scope denial, yst_ rejection,
+and revoke:
+
+```sh
+node .agents/skills/verify-studio/scripts/verify-mcp-oauth.mjs
+```
+
+Exercise the Posts MCP server with OAuth access tokens (never write the
 token into evidence files):
 
 ```sh
-STUDIO_MCP_TOKEN=<plaintext> STUDIO_MCP_READ_TOKEN=<read-only-plaintext> \
+STUDIO_MCP_TOKEN=<access-token> STUDIO_MCP_READ_TOKEN=<read-only-access-token> \
 STUDIO_MCP_POST_ID=<post-draft-id> \
 node .agents/skills/verify-studio/scripts/verify-mcp.mjs
 ```
 
-Exercise video MCP tools. The script mints `videos:read` / `videos:write` tokens
-through the same Settings server function when env tokens are omitted:
+Exercise video MCP tools. The script mints OAuth grants with `videos:read` /
+`videos:write` when env tokens are omitted:
 
 ```sh
 node .agents/skills/verify-studio/scripts/verify-videos-mcp.mjs

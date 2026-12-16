@@ -29,6 +29,12 @@ vi.mock('../src/server/draft-ai.server', () => ({
   reconcileDraftAiJobs: mocks.reconcileDraftAiJobs,
 }))
 vi.mock('../src/server/mcp.server', () => ({ handleStudioMcp: vi.fn(async () => new Response('mcp')) }))
+vi.mock('../src/server/mcp-oauth', () => ({
+  studioOAuth: () => ({
+    fetch: async () => new Response('oauth'),
+    purgeExpiredData: async () => undefined,
+  }),
+}))
 
 const config: Unstable_Config = unstable_readConfig(
   { config: fileURLToPath(new URL('../wrangler.jsonc', import.meta.url)) },

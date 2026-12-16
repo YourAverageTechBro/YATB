@@ -4,7 +4,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { toJSONAsync } from 'seroval'
+import { mintMcpAccessToken } from './oauth-client.mjs'
 
 const origin = process.env.STUDIO_URL ?? 'http://localhost:3001'
 const email = process.env.STUDIO_TEST_EMAIL ?? 'videos-mcp-proof@youraveragetechbro.com'
@@ -24,11 +24,11 @@ function studioDb() {
   const state = resolve('apps/studio/.wrangler/state')
   for (const file of sqliteFiles(state)) {
     const candidate = new DatabaseSync(file)
-    const table = candidate.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_access_token'").get()
+    const table = candidate.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user'").get()
     if (table) return candidate
     candidate.close()
   }
-  throw new Error('Local Studio D1 database with mcp_access_token was not found')
+  throw new Error('Local Studio D1 database was not found')
 }
 
 function parseTool(result) {
@@ -83,42 +83,14 @@ assert(login.ok, `Sign-in returned ${login.status}`)
 const cookie = login.headers.get('set-cookie')?.split(';', 1)[0]
 assert(cookie, 'Sign-in returned no cookie')
 
-const manifest = await fetch(`${origin}/src/server/mcp-tokens.functions.ts?tss-serverfn-split`)
-assert(manifest.ok, `Token function manifest returned ${manifest.status}`)
-const ids = Object.fromEntries([... (await manifest.text()).matchAll(/id: "([^"]+)",\n\s*name: "([^"]+)"/g)].map((match) => [match[2], match[1]]))
-
-async function callFn(name, data) {
-  const response = await fetch(`${origin}/_serverFn/${ids[name]}`, {
-    method: 'POST',
-    headers: {
-      Origin: origin,
-      Cookie: cookie,
-      'Content-Type': 'application/json',
-      'x-tsr-serverfn': 'true',
-    },
-    body: JSON.stringify(await toJSONAsync({ data })),
-  })
-  const body = await response.text()
-  assert(response.ok, `${name} returned HTTP ${response.status}: ${body.slice(0, 300)}`)
-  return body
-}
-
-function extractPlaintext(body) {
-  const match = body.match(/yst_[0-9a-f]{64}/)
-  assert(match, 'createMcpAccessToken did not return plaintext')
-  return match[0]
-}
-
-const writeBody = await callFn('createMcpAccessToken', {
-  name: 'videos-mcp-write',
+const writeToken = process.env.STUDIO_MCP_TOKEN ?? (await mintMcpAccessToken(origin, cookie, {
+  clientName: 'videos-mcp-write',
   scopes: ['videos:read', 'videos:write'],
-})
-const readBody = await callFn('createMcpAccessToken', {
-  name: 'videos-mcp-read',
+})).access_token
+const readToken = process.env.STUDIO_MCP_READ_TOKEN ?? (await mintMcpAccessToken(origin, cookie, {
+  clientName: 'videos-mcp-read',
   scopes: ['videos:read'],
-})
-const writeToken = process.env.STUDIO_MCP_TOKEN ?? extractPlaintext(writeBody)
-const readToken = process.env.STUDIO_MCP_READ_TOKEN ?? extractPlaintext(readBody)
+})).access_token
 
 const tools = await withClient(writeToken, (client) => client.listTools())
 const names = tools.tools.map((tool) => tool.name).sort()
